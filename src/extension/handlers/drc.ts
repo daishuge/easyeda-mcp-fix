@@ -31,6 +31,10 @@ export const drcHandlers: Record<string, (params: Record<string, any>) => Promis
 		);
 	},
 
+	'pcb.drc.overwriteCurrentRuleConfig': async (params) => {
+		return eda.pcb_Drc.overwriteCurrentRuleConfiguration(params.ruleConfiguration);
+	},
+
 	'pcb.drc.renameRuleConfig': async (params) => {
 		return eda.pcb_Drc.renameRuleConfiguration(params.originalName, params.newName);
 	},

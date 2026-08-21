@@ -20,6 +20,25 @@ function base64ToFile(base64: string, fileName: string, mimeType = 'application/
 }
 
 export const fileManagerHandlers: Record<string, (params: Record<string, any>) => Promise<any>> = {
+	'project.create': async (params) => {
+		const projectUuid = await eda.dmt_Project.createProject(
+			params.projectFriendlyName,
+			params.projectName,
+			params.teamUuid,
+			params.folderUuid,
+			params.description,
+			params.collaborationMode,
+		);
+		if (!projectUuid) {
+			throw new Error('Failed to create EasyEDA project');
+		}
+		return {
+			projectUuid,
+			projectFriendlyName: params.projectFriendlyName,
+			projectName: params.projectName,
+		};
+	},
+
 	'fileManager.getDocumentSource': async () => {
 		const [source, project, doc] = await Promise.all([
 			eda.sys_FileManager.getDocumentSource(),

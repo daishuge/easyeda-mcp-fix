@@ -5,14 +5,25 @@ const AUTO_CONNECT_KEY = 'autoConnect';
 
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
 export function activate(status?: 'onStartupFinished', arg?: string): void {
+	// Force auto-connect on every startup (bypass headerMenus which don't render in LCEDA 3.x)
 	try {
-		const autoConnect = eda.sys_Storage.getExtensionUserConfig(AUTO_CONNECT_KEY);
-		if (autoConnect) {
-			startLiveMode(extensionConfig.uuid);
-			connectToMcpServers(extensionConfig.uuid);
+		startLiveMode(extensionConfig.uuid);
+		connectToMcpServers(extensionConfig.uuid);
+		try {
+			eda.sys_Storage.setExtensionUserConfig(AUTO_CONNECT_KEY, true).catch(() => {});
+		} catch {
+			// storage failure is non-fatal
 		}
-	} catch {
-		// Storage API unavailable or failed — skip auto-connect
+	} catch (err: any) {
+		try {
+			eda.sys_Message.showToastMessage(
+				'[vibe-micro-fix] auto-connect failed: ' + (err instanceof Error ? err.message : String(err)),
+				ESYS_ToastMessageType.ERROR,
+				8,
+			);
+		} catch {
+			// nothing more to do
+		}
 	}
 }
 

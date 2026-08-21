@@ -19,41 +19,59 @@ function resolveComponentTemplates(comp: any, netlist: ParsedNetlist): void {
 	}
 }
 
-// Known-good library UUIDs for net flags and net ports.
-// EasyEDA Pro's createNetFlag/createNetPort internally fetch the symbol definition
-// from the library server using these UUIDs. The defaults are often stale, causing
-// 404 "device not found" errors. We set them explicitly on every call to avoid this.
-const SYSTEM_LIBRARY_UUID = '0819f05c4eef4c71ace90d822a990e87';
+/**
+ * Apply an explicit device-UUID override for a net flag / net port.
+ *
+ * History — this is the fix for a total failure of net flag and net port
+ * creation. The previous version pushed a hard-coded "known-good" UUID before
+ * *every* create, on the theory that EasyEDA's own defaults go stale. Those
+ * constants then went stale themselves: setNetFlagComponentUuid_* and
+ * setNetPortComponentUuid_* resolve the UUID through getComponentDetail, which
+ * 404s and throws "获取器件详情失败". The throw happened *before*
+ * createNetFlag/createNetPort ran, so every GND symbol and every net port
+ * failed to place — the only way through was to pass an empty uuid so that the
+ * override was skipped entirely.
+ *
+ * Two changes make that unreachable:
+ *   1. No default UUID is pushed. With no override, EasyEDA resolves its own
+ *      current device for the requested kind, which is correct in the normal
+ *      case (verified on v3.2.166: Ground resolves to "Ground-GND", BI to
+ *      "Netport-BI").
+ *   2. An explicit override is best-effort. A UUID the library cannot resolve
+ *      degrades to EasyEDA's default and reports a warning, rather than
+ *      aborting a create that would otherwise have succeeded.
+ */
+async function applyDeviceUuidOverride(
+	component: any,
+	setter: ((c: any) => Promise<boolean>) | undefined,
+): Promise<string | undefined> {
+	if (!component?.uuid || !setter) return undefined;
+	try {
+		const applied = await setter(component);
+		if (!applied) {
+			return `Device uuid override "${component.uuid}" was rejected by EasyEDA. Placed using EasyEDA's default device for this kind instead.`;
+		}
+		return undefined;
+	} catch (err: any) {
+		return `Device uuid override "${component.uuid}" could not be resolved (${err?.message ?? err}). Placed using EasyEDA's default device for this kind instead.`;
+	}
+}
 
-const NET_FLAG_UUIDS: Record<string, string> = {
-	Power: 'df5797623e9a453a8e185b8ecff60622',
-	Ground: '18e562bab0e24c4ab395153b0e617a77',
-	AnalogGround: 'b0ac093c6086497c9da8da887c8876aa',
-	ProtectGround: '8791cdedccf84dbcae5ec6ff270f5461',
-};
-
-const NET_PORT_UUIDS: Record<string, string> = {
-	IN: '919ad5cad55a4957942399272575463a',
-	OUT: '3e57f47b50c54427af587824696bcbde',
-	BI: 'c6d0f66dd0ff440a9af8639aef562e24',
-};
+/** Attach a non-fatal warning to a primitive result without changing its shape. */
+function withWarning(result: any, warning: string | undefined): any {
+	if (!warning || typeof result !== 'object' || result === null) return result;
+	return { ...result, warning };
+}
 
 async function createOneNetFlag(params: Record<string, any>) {
-	const component = params.component ?? {
-		libraryUuid: SYSTEM_LIBRARY_UUID,
-		uuid: NET_FLAG_UUIDS[params.identification],
+	const setterMap: Record<string, (c: any) => Promise<boolean>> = {
+		Power: (c) => eda.sch_PrimitiveComponent.setNetFlagComponentUuid_Power(c),
+		Ground: (c) => eda.sch_PrimitiveComponent.setNetFlagComponentUuid_Ground(c),
+		AnalogGround: (c) => eda.sch_PrimitiveComponent.setNetFlagComponentUuid_AnalogGround(c),
+		ProtectGround: (c) => eda.sch_PrimitiveComponent.setNetFlagComponentUuid_ProtectGround(c),
 	};
-	if (component?.uuid) {
-		const setterMap: Record<string, (c: any) => Promise<boolean>> = {
-			Power: (c) => eda.sch_PrimitiveComponent.setNetFlagComponentUuid_Power(c),
-			Ground: (c) => eda.sch_PrimitiveComponent.setNetFlagComponentUuid_Ground(c),
-			AnalogGround: (c) => eda.sch_PrimitiveComponent.setNetFlagComponentUuid_AnalogGround(c),
-			ProtectGround: (c) => eda.sch_PrimitiveComponent.setNetFlagComponentUuid_ProtectGround(c),
-		};
-		const setter = setterMap[params.identification];
-		if (setter) await setter(component);
-	}
-	return eda.sch_PrimitiveComponent.createNetFlag(
+	const warning = await applyDeviceUuidOverride(params.component, setterMap[params.identification]);
+	const result = await eda.sch_PrimitiveComponent.createNetFlag(
 		params.identification,
 		params.net,
 		params.x,
@@ -61,23 +79,17 @@ async function createOneNetFlag(params: Record<string, any>) {
 		params.rotation,
 		params.mirror,
 	);
+	return withWarning(result, warning);
 }
 
 async function createOneNetPort(params: Record<string, any>) {
-	const component = params.component ?? {
-		libraryUuid: SYSTEM_LIBRARY_UUID,
-		uuid: NET_PORT_UUIDS[params.direction],
+	const setterMap: Record<string, (c: any) => Promise<boolean>> = {
+		IN: (c) => eda.sch_PrimitiveComponent.setNetPortComponentUuid_IN(c),
+		OUT: (c) => eda.sch_PrimitiveComponent.setNetPortComponentUuid_OUT(c),
+		BI: (c) => eda.sch_PrimitiveComponent.setNetPortComponentUuid_BI(c),
 	};
-	if (component?.uuid) {
-		const setterMap: Record<string, (c: any) => Promise<boolean>> = {
-			IN: (c) => eda.sch_PrimitiveComponent.setNetPortComponentUuid_IN(c),
-			OUT: (c) => eda.sch_PrimitiveComponent.setNetPortComponentUuid_OUT(c),
-			BI: (c) => eda.sch_PrimitiveComponent.setNetPortComponentUuid_BI(c),
-		};
-		const setter = setterMap[params.direction];
-		if (setter) await setter(component);
-	}
-	return eda.sch_PrimitiveComponent.createNetPort(
+	const warning = await applyDeviceUuidOverride(params.component, setterMap[params.direction]);
+	const result = await eda.sch_PrimitiveComponent.createNetPort(
 		params.direction,
 		params.net,
 		params.x,
@@ -85,12 +97,72 @@ async function createOneNetPort(params: Record<string, any>) {
 		params.rotation,
 		params.mirror,
 	);
+	return withWarning(result, warning);
 }
 
 const schPrimitiveApi = {
 	get: (ids: string[]) => eda.sch_PrimitiveComponent.get(ids),
 	modify: (id: string, prop: Record<string, any>) => eda.sch_PrimitiveComponent.modify(id, prop),
 };
+
+// The schematic SDK reserializes an entire part from the partial property
+// object passed to modify(). Supplier/BOM data was the first observed casualty,
+// but live verification later caught a designator-only edit changing rotation
+// 270 -> 90 as well. Preserve placement and presentation fields in the .eext
+// itself; the daemon carries the same guard so version skew remains safe.
+const SCHEMATIC_COMPONENT_PRESERVE_FIELDS = [
+	...BASE_METADATA_PRESERVE_FIELDS,
+	'x',
+	'y',
+	'rotation',
+	'mirror',
+	'addIntoBom',
+	'addIntoPcb',
+	'designator',
+	'name',
+] as const;
+
+/**
+ * Give a freshly created component a Unique ID if EasyEDA did not.
+ *
+ * eda.sch_PrimitiveComponent.create() returns a component with uniqueId "".
+ * A component with an empty Unique ID is silently ignored by the netlist
+ * engine: it never shows up in connectivity queries, never appears in DRC, and
+ * never reaches the BOM — while looking completely normal on the canvas. That
+ * makes it one of the nastiest ways to lose a part, because every visual check
+ * passes.
+ *
+ * The id space is "ggeN". We take the highest N currently in the document and
+ * allocate the next one. The write goes through preserveMetadataOnModify so
+ * that setting uniqueId cannot clear supplier/otherProperty fields.
+ */
+async function ensureUniqueId(created: any): Promise<any> {
+	if (!created?.primitiveId || created.uniqueId) return created;
+
+	const raw = await eda.sch_PrimitiveComponent.getAll(undefined, false);
+	const comps: any[] = Array.isArray(raw) ? raw : [];
+	let highest = 0;
+	for (const c of comps) {
+		const m = /^gge(\d+)$/.exec(String(c?.uniqueId ?? ''));
+		if (m) highest = Math.max(highest, Number(m[1]));
+	}
+	const uniqueId = `gge${highest + 1}`;
+
+	try {
+		await preserveMetadataOnModify(
+			schPrimitiveApi,
+			SCHEMATIC_COMPONENT_PRESERVE_FIELDS,
+			created.primitiveId,
+			{ uniqueId },
+		);
+	} catch (err: any) {
+		// Never fail the create over this — report it so the caller can set the
+		// id explicitly with sch_modify_component rather than shipping a part
+		// that is invisible to the netlist.
+		return withWarning(created, `Component was created but could not be given a Unique ID (${err?.message ?? err}). It will be ignored by the netlist until one is set via sch_modify_component.`);
+	}
+	return { ...created, uniqueId };
+}
 
 export const schComponentHandlers: Record<string, (params: Record<string, any>) => Promise<any>> = {
 	'sch.component.create': async (params) => {
@@ -104,8 +176,9 @@ export const schComponentHandlers: Record<string, (params: Record<string, any>) 
 			params.addIntoBom,
 			params.addIntoPcb,
 		);
+		const withId = await ensureUniqueId(result);
 		invalidateNetlistCache();
-		return result;
+		return withId;
 	},
 
 	'sch.component.createNetFlag': async (params) => {
@@ -147,7 +220,7 @@ export const schComponentHandlers: Record<string, (params: Record<string, any>) 
 	'sch.component.modify': async (params) => {
 		const result = await preserveMetadataOnModify(
 			schPrimitiveApi,
-			BASE_METADATA_PRESERVE_FIELDS,
+			SCHEMATIC_COMPONENT_PRESERVE_FIELDS,
 			params.primitiveId,
 			params.property,
 		);
@@ -178,14 +251,46 @@ export const schComponentHandlers: Record<string, (params: Record<string, any>) 
 			supplier: c?.supplier ?? null,
 		});
 
-		const processPage = async (pageInfo: { uuid?: string; name?: string }) => {
+		/**
+		 * Guard against a "half swap".
+		 *
+		 * This tool deliberately preserves otherProperty (Value, LCSC Part Name,
+		 * Description) and the symbol. That is exactly right when rotating to an
+		 * equivalent part — same 10kΩ, different brand. It is exactly wrong when
+		 * the replacement has different parameters: the supplier fields then point
+		 * at the new part while the displayed value, the BOM value and the symbol
+		 * name still describe the old one. The schematic reads 22Ω, the BOM orders
+		 * 0Ω, and no netlist or DRC check can see the difference — it only shows up
+		 * if a human happens to look at the value text.
+		 *
+		 * So we look the replacement part up and refuse the whole operation if its
+		 * Value differs from any matched component's. Changing a part's parameters
+		 * is a delete + sch_create_component job, not a metadata swap.
+		 */
+		let replacementValue: string | undefined;
+		if (replace.supplierId && params.allowParameterChange !== true) {
+			try {
+				const devs: any = await eda.lib_Device.getByLcscIds([replace.supplierId], undefined);
+				const dev = Array.isArray(devs) ? devs[0] : devs;
+				const v = dev?.otherProperty?.Value;
+				if (typeof v === 'string' && v.length > 0) replacementValue = v;
+			} catch {
+				// Library unreachable — fall through unguarded rather than block a
+				// legitimate swap. The tool description still carries the warning.
+			}
+		}
+
+		// Pass 1: collect every match without modifying anything, so the guard can
+		// veto the operation as a whole. Modifying as we go would leave a partial
+		// swap behind when the veto fires on a later page.
+		const parameterChanges: string[] = [];
+		const collectPage = async (pageInfo: { uuid?: string; name?: string }) => {
 			const raw = await eda.sch_PrimitiveComponent.getAll(undefined, false);
 			const comps: any[] = Array.isArray(raw) ? raw : [];
 			for (const c of comps) {
 				if (!matchesFilter(c, match)) continue;
 				const before = captureBefore(c);
-				const after = { ...before, ...replace };
-				const entry: any = {
+				swapped.push({
 					primitiveId: c.primitiveId,
 					designator: c.designator,
 					// Multi-schematic projects (e.g. Splitflap Board1/2/3 in one project)
@@ -194,28 +299,55 @@ export const schComponentHandlers: Record<string, (params: Record<string, any>) 
 					page: pageInfo.name ?? null,
 					pageUuid: pageInfo.uuid ?? null,
 					before,
-					after,
-				};
-				if (!dryRun) {
+					after: { ...before, ...replace },
+				});
+				const currentValue = c?.otherProperty?.Value;
+				if (replacementValue !== undefined && typeof currentValue === 'string' && currentValue !== replacementValue) {
+					parameterChanges.push(`${c.designator ?? c.primitiveId}: ${currentValue} → ${replacementValue}`);
+				}
+			}
+		};
+
+		const walk = async (visit: (p: { uuid?: string; name?: string }) => Promise<void>) => {
+			if (params.allSchematicPages) {
+				await forEachSchematicPage(visit);
+			} else {
+				const current: any = await eda.dmt_Schematic.getCurrentSchematicPageInfo();
+				await visit({ uuid: current?.uuid, name: current?.name });
+			}
+		};
+
+		await walk(collectPage);
+
+		if (parameterChanges.length > 0) {
+			throw new Error(
+				`Refusing to swap: the replacement part has a different Value, so this would leave a half-swapped component ` +
+					`(supplier fields updated, but Value / LCSC Part Name / Description / symbol still describing the old part). ` +
+					`Affected: ${parameterChanges.join(', ')}. ` +
+					`To genuinely change a part's parameters, delete the component and place the new one with sch_create_component ` +
+					`(restore its designator and uniqueId afterwards). ` +
+					`If you really do want supplier metadata rewritten while keeping the existing value text, pass allowParameterChange: true.`,
+			);
+		}
+
+		// Pass 2: apply.
+		if (!dryRun && swapped.length > 0) {
+			const byId = new Map(swapped.map((e) => [e.primitiveId, e]));
+			await walk(async () => {
+				const raw = await eda.sch_PrimitiveComponent.getAll(undefined, false);
+				const comps: any[] = Array.isArray(raw) ? raw : [];
+				for (const c of comps) {
+					if (!byId.has(c.primitiveId)) continue;
 					await preserveMetadataOnModify(
 						schPrimitiveApi,
-						BASE_METADATA_PRESERVE_FIELDS,
+						SCHEMATIC_COMPONENT_PRESERVE_FIELDS,
 						c.primitiveId,
 						replace,
 					);
 				}
-				swapped.push(entry);
-			}
-		};
-
-		if (params.allSchematicPages) {
-			await forEachSchematicPage(processPage);
-		} else {
-			const current: any = await eda.dmt_Schematic.getCurrentSchematicPageInfo();
-			await processPage({ uuid: current?.uuid, name: current?.name });
+			});
+			invalidateNetlistCache();
 		}
-
-		if (!dryRun && swapped.length > 0) invalidateNetlistCache();
 
 		return { dryRun, swappedCount: swapped.length, swapped };
 	},

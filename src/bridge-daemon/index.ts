@@ -12,14 +12,14 @@
  * for the agent to pick up.
  *
  * Singleton: only one daemon per state directory; second start exits 0.
- * Idle exit: shuts down N seconds after the last MCP client disconnects
- * (default 5s; set EDA_BRIDGE_IDLE_EXIT_SEC=0 for immediate, large number to
- * effectively disable).
+ * Idle exit: shuts down N seconds after the last MCP client and registered
+ * extension disconnect (default 5s; set EDA_BRIDGE_IDLE_EXIT_SEC=0 for
+ * immediate, large number to effectively disable).
  */
 import { WebSocketServer, WebSocket } from 'ws';
 import type { IncomingMessage } from 'http';
 import { createServer as createNetServer, type Socket as NetSocket } from 'node:net';
-import { mkdir, unlink, writeFile, chmod } from 'node:fs/promises';
+import { mkdir, unlink, writeFile, chmod, readFile } from 'node:fs/promises';
 import { statSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
@@ -157,6 +157,7 @@ function formatInstanceList(instances: InstanceInfo[]): string {
 	return instances
 		.map((info) => {
 			const parts = [`  - ${info.instanceId}`];
+			if (info.extensionVersion) parts.push(`extension: v${info.extensionVersion}`);
 			if (info.projectName) parts.push(`project: "${info.projectName}"`);
 			if (info.currentDocument) {
 				parts.push(`active: "${info.currentDocument}" (${info.documentType || 'unknown'})`);
@@ -300,6 +301,8 @@ function disconnectClient(client: McpClient): void {
 function updateInstanceInfo(instanceId: string, data: Record<string, unknown>): void {
 	const ext = extensions.get(instanceId);
 	if (!ext) return;
+	if (data.extensionUuid !== undefined) ext.info.extensionUuid = data.extensionUuid as string;
+	if (data.extensionVersion !== undefined) ext.info.extensionVersion = data.extensionVersion as string;
 	if (data.projectName !== undefined) ext.info.projectName = data.projectName as string;
 	if (data.currentDocument !== undefined) ext.info.currentDocument = data.currentDocument as string;
 	if (data.documentType !== undefined) ext.info.documentType = data.documentType as string;
@@ -376,7 +379,7 @@ async function refreshAllInstanceInfo(): Promise<void> {
 // -----------------------------------------------------------------------------
 
 function scheduleIdleExitCheck(): void {
-	if (clients.size > 0) {
+	if (clients.size > 0 || extensions.size > 0) {
 		if (idleExitTimer !== null) {
 			clearTimeout(idleExitTimer);
 			idleExitTimer = null;
@@ -387,8 +390,8 @@ function scheduleIdleExitCheck(): void {
 	const sec = idleExitSeconds();
 	idleExitTimer = setTimeout(() => {
 		idleExitTimer = null;
-		if (clients.size === 0) {
-			log(`Idle for ${sec}s with no MCP clients — shutting down.`);
+		if (clients.size === 0 && extensions.size === 0) {
+			log(`Idle for ${sec}s with no MCP clients or extensions — shutting down.`);
 			shutdown(0);
 		}
 	}, sec * 1000);
@@ -470,6 +473,7 @@ function startWebSocketServer(): Promise<void> {
 				const ext: Extension = { ws, info: { instanceId, connectedAt: Date.now() } };
 				extensions.set(instanceId, ext);
 				registered = true;
+				cancelIdleExit();
 				log(`Extension connected (instance: ${instanceId})`);
 				ws.send(JSON.stringify({ type: 'hello', agentId: 'daemon' }));
 				requestInstanceInfo(instanceId).catch(() => { /* non-critical */ });
@@ -517,6 +521,7 @@ function startWebSocketServer(): Promise<void> {
 						p.reject(new Error(`EDA Pro Extension disconnected (instance: ${instanceId})`));
 					}
 				}
+				scheduleIdleExitCheck();
 			});
 
 			ws.on('error', (err) => {
@@ -611,6 +616,12 @@ let udsMonitorInterval: ReturnType<typeof setInterval> | null = null;
 let udsMonitorExitTimer: ReturnType<typeof setTimeout> | null = null;
 
 function startUdsFileMonitor(sockPath: string): void {
+	// Windows uses a Named Pipe rather than a filesystem-backed Unix socket.
+	// statSync() exposes a connection-dependent synthetic inode for that pipe,
+	// so comparing dev:ino after a client connects falsely looks like the pipe
+	// was replaced and makes a healthy daemon self-terminate every five seconds.
+	if (process.platform === 'win32') return;
+
 	try {
 		const st = statSync(sockPath);
 		udsInodeKey = `${st.dev}:${st.ino}`;
@@ -671,6 +682,19 @@ async function bindUdsWithSingletonCheck(): Promise<void> {
 	log(`Stale socket at ${sockPath} — unlinking and retrying.`);
 	try { await unlink(sockPath); } catch { /* noop */ }
 	await startUdsServer(sockPath);
+}
+
+async function windowsSingletonAlreadyRunning(): Promise<boolean> {
+	if (process.platform !== 'win32') return false;
+	try {
+		const existingPid = Number((await readFile(pidPath(), 'utf8')).trim());
+		if (!Number.isInteger(existingPid) || existingPid <= 0 || existingPid === process.pid) return false;
+		process.kill(existingPid, 0);
+		log(`Another daemon already running as pid ${existingPid} — exiting.`);
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 function probeAlive(path: string, timeoutMs = 300): Promise<boolean> {
@@ -751,6 +775,7 @@ async function main(): Promise<void> {
 	// socket, which carries file-writing tool calls. Explicit chmod because
 	// mkdir's mode is subject to umask. Best-effort — don't abort startup.
 	await chmod(stateDir(), 0o700).catch((err) => log('chmod state dir failed:', err));
+	if (await windowsSingletonAlreadyRunning()) return;
 	await bindUdsWithSingletonCheck();
 	// Per-run WS auth token (C4): written after the singleton check so a
 	// second daemon start cannot clobber the running daemon's token.

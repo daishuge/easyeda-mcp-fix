@@ -147,6 +147,20 @@ export function writeTools(ctx: ToolContext): ToolDef[] {
 		},
 
 		{
+			name: 'pcb_rebuild_pours',
+			description:
+				'Rebuild the native copper fill for existing PCB pour regions. Use this after loading or changing pours and before treating DRC connectivity as authoritative. The operation can be limited by net and layer; omit both to rebuild every pour in the active PCB.',
+			inputShape: withDocumentParam({
+				net: z.string().optional().describe('Optional net name filter'),
+				layer: layerParam(LAYER_DESC).optional(),
+			}),
+			handler: async (params) => {
+				const result = await ctx.sendToExtension('pcb.rebuild.pours', params);
+				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+			},
+		},
+
+		{
 			name: 'pcb_create_fill',
 			description: `Create a fill region on the PCB. ${PCB_COORD_NOTE}`,
 			inputShape: withDocumentParam({

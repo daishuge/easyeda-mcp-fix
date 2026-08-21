@@ -13,8 +13,8 @@ import * as assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createConnection, type Socket as NetSocket } from 'node:net';
 import { mkdtemp, rm, access, unlink, writeFile, readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join, resolve as resolvePath } from 'node:path';
+import { platform, tmpdir } from 'node:os';
+import { basename, join, resolve as resolvePath } from 'node:path';
 import { WebSocket } from 'ws';
 
 const DAEMON_SRC = resolvePath(__dirname, '..', 'src', 'bridge-daemon', 'index.ts');
@@ -37,11 +37,14 @@ function nextPort(): number {
 async function startDaemon(opts: { idleExitSec?: number; env?: Record<string, string> } = {}): Promise<Harness> {
 	const stateDir = await mkdtemp(join(tmpdir(), 'easyeda-bridge-test-'));
 	const wsPort = nextPort();
-	const sockPath = join(stateDir, 'bridge.sock');
+	const sockPath = platform() === 'win32'
+		? `\\\\.\\pipe\\easyeda-bridge-test-${basename(stateDir)}`
+		: join(stateDir, 'bridge.sock');
 
 	const env = {
 		...process.env,
 		EDA_BRIDGE_STATE_DIR: stateDir,
+		EDA_BRIDGE_SOCKET_PATH: sockPath,
 		EDA_WS_PORT: String(wsPort),
 		EDA_BRIDGE_IDLE_EXIT_SEC: String(opts.idleExitSec ?? 60),
 		EDA_WS_ALLOW_ALL_ORIGINS: '1',
@@ -436,6 +439,39 @@ test('idle exit: daemon exits ~N seconds after last MCP client disconnects', asy
 	}
 });
 
+test('idle exit: connected extension keeps daemon alive until it disconnects', async () => {
+	const h = await startDaemon({ idleExitSec: 1 });
+	try {
+		const ext = new MockExtension(h.wsPort, '1d1e0001');
+		const hello = nextMessage(ext.ws, (msg) => msg.type === 'hello');
+		await ext.ready();
+		await hello;
+
+		// Registration must cancel the startup idle timer even before an MCP
+		// client connects.
+		await new Promise((r) => setTimeout(r, 1500));
+		assert.equal(h.daemon.exitCode, null, 'daemon should stay alive after an extension registers');
+
+		const client = new MockMcpClient(h.sockPath);
+		await client.ready();
+		await client.listTools();
+		const instances = await client.callTool('list_instances', {});
+		assert.equal(JSON.parse(instances.result.content[0].text).connectedInstanceCount, 1);
+		await client.close();
+
+		// The configured idle deadline must not apply while a registered
+		// extension remains connected.
+		await new Promise((r) => setTimeout(r, 1500));
+		assert.equal(h.daemon.exitCode, null, 'daemon should stay alive while an extension is connected');
+
+		await ext.close();
+		const code = await waitForExit(h.daemon, 4000);
+		assert.equal(code, 0, 'daemon should exit after the last extension disconnects');
+	} finally {
+		await h.cleanup();
+	}
+});
+
 test('bridge_restart returns a response, then the daemon exits', async () => {
 	const h = await startDaemon();
 	try {
@@ -487,7 +523,8 @@ test('extension disconnect mid-call surfaces an error, not a hang', async () => 
 });
 
 // UDS monitor: 5s poll + 1s grace. Allow a generous 10s window for the daemon
-// to notice the file change and exit. Skipped under CI fast-mode if env says so.
+// to notice the file change and exit. Windows uses named pipes, which have no
+// socket file or inode to unlink/replace, so these checks are POSIX-only.
 async function waitForExit(daemon: ChildProcess, timeoutMs: number): Promise<number | null> {
 	return new Promise((resolve) => {
 		if (daemon.exitCode !== null) return resolve(daemon.exitCode);
@@ -496,7 +533,7 @@ async function waitForExit(daemon: ChildProcess, timeoutMs: number): Promise<num
 	});
 }
 
-test('UDS monitor: daemon self-terminates when its socket file is unlinked', async () => {
+test('UDS monitor: daemon self-terminates when its socket file is unlinked', { skip: platform() === 'win32' }, async () => {
 	const h = await startDaemon();
 	try {
 		await unlink(h.sockPath);
@@ -507,7 +544,7 @@ test('UDS monitor: daemon self-terminates when its socket file is unlinked', asy
 	}
 });
 
-test('UDS monitor: daemon self-terminates when its socket file is replaced with a different inode', async () => {
+test('UDS monitor: daemon self-terminates when its socket file is replaced with a different inode', { skip: platform() === 'win32' }, async () => {
 	const h = await startDaemon();
 	try {
 		// Swap the live socket for a regular file at the same path so the inode

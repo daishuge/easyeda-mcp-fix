@@ -23,6 +23,8 @@ export function builtinTools(ctx: ToolContext): ToolDef[] {
 							connectedInstanceCount: instances.length,
 							instances: instances.map((info) => ({
 								instanceId: info.instanceId,
+								extensionUuid: info.extensionUuid,
+								extensionVersion: info.extensionVersion,
 								projectName: info.projectName,
 								currentDocument: info.currentDocument,
 								documentType: info.documentType,
@@ -38,6 +40,10 @@ export function builtinTools(ctx: ToolContext): ToolDef[] {
 			description: `Restart the EasyEDA bridge daemon. Use this only after the bridge-daemon code itself
 has changed (new tools, fixed handler logic, etc.) and you want the new code loaded without manually
 killing the process.
+
+This does not reload the installed .eext. If code under src/extension changed, build a newer-version
+.eext, install it in EasyEDA Pro, and reload or restart EasyEDA Pro. Restarting only the daemon leaves
+the old extension handler bundle running inside EasyEDA.
 
 DO NOT use this just because the EasyEDA browser extension was reloaded — the extension reconnects
 to the existing daemon over WebSocket on its own. The daemon doesn't need restarting for that.
@@ -66,7 +72,7 @@ Returns { ok, pidWas, message } before the daemon exits (~100ms grace for respon
 						text: JSON.stringify({
 							ok: true,
 							pidWas: process.pid,
-							message: 'daemon exiting in ~100ms; proxies will respawn it on reconnect',
+							message: 'daemon exiting in ~100ms; proxies will respawn it on reconnect. Installed .eext code is not reloaded.',
 						}, null, 2),
 					}],
 				};
@@ -96,6 +102,8 @@ Returns { ok, pidWas, message } before the daemon exits (~100ms grace for respon
 							connectedInstanceCount: instances.length,
 							instances: instances.map((info) => ({
 								instanceId: info.instanceId,
+								extensionUuid: info.extensionUuid,
+								extensionVersion: info.extensionVersion,
 								projectName: info.projectName,
 								currentDocument: info.currentDocument,
 								documentType: info.documentType,

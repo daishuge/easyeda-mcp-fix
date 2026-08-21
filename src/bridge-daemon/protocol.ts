@@ -1,4 +1,4 @@
-import { homedir } from 'node:os';
+import { homedir, platform } from 'node:os';
 import { join } from 'node:path';
 
 // State directory layout (overridable via EDA_BRIDGE_STATE_DIR).
@@ -7,7 +7,17 @@ export function stateDir(): string {
 	return process.env.EDA_BRIDGE_STATE_DIR || join(homedir(), '.easyeda-mcp');
 }
 
+// On Windows, Node's AF_UNIX support against filesystem paths is broken
+// (`net.Server.listen` returns EACCES on user-owned paths in Node 22+).
+// Windows Named Pipes are the proper Windows IPC and Node handles them
+// transparently via the same net.createServer/createConnection API.
+// The pid, log, and ws-token files still live under stateDir().
 export function socketPath(): string {
+	const override = process.env.EDA_BRIDGE_SOCKET_PATH;
+	if (override) return override;
+	if (platform() === 'win32') {
+		return '\\\\.\\pipe\\easyeda-bridge';
+	}
 	return join(stateDir(), 'bridge.sock');
 }
 
@@ -57,9 +67,9 @@ export function callToolTimeoutMs(): number {
 	return extensionRequestTimeoutMs() * 3 + 30000;
 }
 
-// Idle exit: daemon exits this many seconds after the last MCP client
-// disconnects. Extension connections do NOT count toward idle — when no MCP
-// client is talking, there's nothing for the extension to do anyway.
+// Idle exit: daemon exits this many seconds after the last MCP client and
+// registered extension disconnect. Keeping the daemon alive for a connected
+// extension avoids severing its socket between short-lived MCP proxy sessions.
 export function idleExitSeconds(): number {
 	const v = process.env.EDA_BRIDGE_IDLE_EXIT_SEC;
 	if (v === undefined || v === '') return 5;

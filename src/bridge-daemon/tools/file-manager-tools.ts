@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { basename, dirname } from 'node:path';
 import type { ToolDef, ToolContext } from '../types';
 import { withInstanceParam, withDocumentParam } from './query-params';
 import { backupDocument, backupProject, formatBackupSummary, type BackupResult } from '../backup';
@@ -51,6 +51,19 @@ const ValidateMode = z.enum(['off', 'warn', 'strict']);
 type ValidateMode = z.infer<typeof ValidateMode>;
 const UPLOAD_VALIDATE_DEFAULT: ValidateMode = 'strict';
 
+function legacyEproImportError(error: unknown, existingProjectUuid?: string): Error {
+	const originalMessage = error instanceof Error ? error.message : String(error);
+	const recovery = existingProjectUuid
+		? 'Prepare or export the archive as .epro2, then retry project_import_file with the same existingProjectUuid.'
+		: 'Create an empty target project, prepare or export the archive as .epro2, then retry project_import_file with that project\'s existingProjectUuid.';
+	const message = `${originalMessage}\n\nLegacy .epro import was rejected by this EasyEDA Pro runtime. `
+		+ 'Some standalone runtimes (confirmed in EasyEDA Pro 3.2.166) reject legacy .epro archives '
+		+ `while accepting .epro2 for existing-project imports. ${recovery}`;
+	const wrapped = new Error(message, { cause: error });
+	if (error instanceof Error) wrapped.name = error.name;
+	return wrapped;
+}
+
 
 /** Returns an abort reason string if validation should block the upload, else null. */
 function abortReason(mode: ValidateMode, report: ValidationReport): string | null {
@@ -84,6 +97,25 @@ async function fetchCurrentSourceAndContext(
 
 export function fileManagerTools(ctx: ToolContext): ToolDef[] {
 	return [
+		{
+			name: 'project_create',
+			description: `Create an empty EasyEDA Pro project and return its UUID.
+Use this when a safe staging target is required before importing a project archive.
+The project name must contain only letters, digits, and hyphens and must be unique.`,
+			inputShape: withInstanceParam({
+				projectFriendlyName: z.string().min(1).describe('User-facing project name'),
+				projectName: z.string().regex(/^[A-Za-z0-9-]+$/).optional().describe(
+					'Unique internal project name; letters, digits, and hyphens only',
+				),
+				teamUuid: z.string().optional().describe('Optional team UUID; omit for personal workspace'),
+				folderUuid: z.string().optional().describe('Optional destination folder UUID'),
+				description: z.string().optional().describe('Optional project description'),
+			}),
+			handler: async ({ instance_id, ...rest }) => {
+				const result = await ctx.sendToExtension('project.create', { instance_id, ...rest });
+				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+			},
+		},
 		{
 			name: 'document_get_source',
 			description: `Get the raw source code of the currently active document (schematic page, PCB, or panel).
@@ -241,14 +273,18 @@ All internal files are human-readable newline-delimited JSON arrays.${WORKFLOW_H
 		},
 		{
 			name: 'project_import_file',
-			description: `Import a project file (.epro) from a local path into EasyEDA Pro.
+			description: `Import a project file (.epro or .epro2) from a local path into EasyEDA Pro.
 Can import into an existing project (replacing its contents) or create a new project.
 Supports EasyEDA Pro, Altium, KiCad, EAGLE, PADS, and LTspice formats.
 When importing into an existing project (existingProjectUuid set), a backup of the prior
 project state is taken automatically and committed to a local git-tracked repo — the
-returned backup.sha references the pre-import state.${WORKFLOW_HINT}`,
+returned backup.sha references the pre-import state.
+The supplied archive is always attempted unchanged. If the runtime rejects a legacy .epro,
+the error includes the proven .epro2 recovery path. In affected standalone runtimes,
+.epro2 is reliable through an existing-project import; create an empty target project first
+and pass existingProjectUuid when the intended operation was a new-project import.${WORKFLOW_HINT}`,
 			inputShape: withInstanceParam({
-				filePath: z.string().describe('Absolute path to the .epro file to import'),
+				filePath: z.string().describe('Absolute path to the .epro or .epro2 file to import'),
 				fileType: z.enum([
 					'EasyEDA Pro', 'JLCEDA', 'JLCEDA Pro', 'EasyEDA',
 					'Altium Designer', 'Protel', 'OrCAD', 'EAGLE', 'KiCad', 'PADS', 'LTspice', 'Allegro',
@@ -260,7 +296,11 @@ returned backup.sha references the pre-import state.${WORKFLOW_HINT}`,
 			handler: async ({ filePath, instance_id, existingProjectUuid, ...rest }) => {
 				const raw = await readFile(filePath);
 				const data = raw.toString('base64');
-				const fileName = filePath.split('/').pop() || 'import.epro';
+				// MCP callers on Windows pass native paths. Splitting only on '/'
+				// forwarded the entire `C:\\...\\board.epro` path as the browser File
+				// name, which EasyEDA rejects. Normalize separators before basename so
+				// the bridge behaves identically for Windows and POSIX callers.
+				const fileName = basename(filePath.replaceAll('\\', '/')) || 'import.epro';
 
 				let backup: BackupResult | undefined;
 				if (existingProjectUuid) {
@@ -271,9 +311,18 @@ returned backup.sha references the pre-import state.${WORKFLOW_HINT}`,
 					});
 				}
 
-				const result = await ctx.sendToExtension('fileManager.importProjectByProjectFile', {
-					data, fileName, instance_id, existingProjectUuid, ...rest,
-				});
+				let result: unknown;
+				try {
+					result = await ctx.sendToExtension('fileManager.importProjectByProjectFile', {
+						data, fileName, instance_id, existingProjectUuid, ...rest,
+					});
+				} catch (error) {
+					// Do not reject or rewrite legacy archives pre-emptively: a future
+					// runtime may accept them again. Add the compatibility hint only
+					// after the EasyEDA import RPC itself rejects this exact .epro call.
+					if (!/\.epro$/i.test(fileName)) throw error;
+					throw legacyEproImportError(error, existingProjectUuid);
+				}
 				const payload: Record<string, unknown> = { ...(result as object) };
 				if (backup) {
 					payload.backup = backup;

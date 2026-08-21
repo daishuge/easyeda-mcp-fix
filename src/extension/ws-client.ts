@@ -1,3 +1,4 @@
+import * as extensionConfig from '../../extension.json';
 import { componentHandlers } from './handlers/component';
 import { trackHandlers } from './handlers/track';
 import { viaHandlers } from './handlers/via';
@@ -25,6 +26,17 @@ import { normalizePcbParams } from './handlers/pcb-params';
 // port-scanning architecture during migration.
 const BRIDGE_PORT = 16168;
 const WS_ID = 'mcp-bridge';
+const NORMAL_CLOSE_CODE = 1000;
+
+/**
+ * EasyEDA Pro 3.2.166 forwards an omitted close code as numeric 0 to the
+ * browser WebSocket. The browser rejects 0 with InvalidAccessError, and that
+ * exception can abort extension deactivation during an upgrade. Always pass a
+ * valid normal-close code and a short reason.
+ */
+function closeBridgeSocket(extensionUuid: string, reason: string): void {
+	eda.sys_WebSocket.close(WS_ID, NORMAL_CLOSE_CODE, reason, extensionUuid);
+}
 
 // Generate a random 8-character hex instance ID for this tab.
 // Stored on globalThis so it survives extension IIFE re-evaluations
@@ -198,6 +210,8 @@ async function getInstanceInfo(): Promise<Record<string, any>> {
 
 		return {
 			instanceId,
+			extensionUuid: extensionConfig.uuid,
+			extensionVersion: extensionConfig.version,
 			// Prefer friendlyName (user-visible display name) over name (a URL
 			// slug populated by the web backend but absent on desktop-local
 			// projects). Both fields are declared on IDMT_ProjectItem in
@@ -208,7 +222,11 @@ async function getInstanceInfo(): Promise<Record<string, any>> {
 			documents,
 		};
 	} catch {
-		return { instanceId };
+		return {
+			instanceId,
+			extensionUuid: extensionConfig.uuid,
+			extensionVersion: extensionConfig.version,
+		};
 	}
 }
 
@@ -323,7 +341,7 @@ function handleMessage(extensionUuid: string, event: MessageEvent<any>): void {
 		if (request.type === 'shutdown') {
 			setConnected(false);
 			try {
-				eda.sys_WebSocket.close(WS_ID, undefined, undefined, extensionUuid);
+				closeBridgeSocket(extensionUuid, 'daemon shutdown');
 			} catch { /* already closed */ }
 			// Reconnect loop in heartbeat / scheduleReconnect will pick this up.
 			scheduleReconnect(extensionUuid);
@@ -388,7 +406,10 @@ function sendResponse(extensionUuid: string, id: string, result?: any, error?: s
 	if (error !== undefined) {
 		response.error = error;
 	} else {
-		response.result = result;
+		// JSON.stringify drops object properties whose value is undefined. That
+		// used to turn a successful optional lookup into `{ id }`, which later
+		// became an invalid MCP text block. Preserve the success explicitly.
+		response.result = result === undefined ? null : result;
 	}
 	const payload = JSON.stringify(response);
 	try {
@@ -482,7 +503,7 @@ function handleConnectionLost(extensionUuid: string): void {
 	// without this close a half-open socket (send threw, host still holds the
 	// registration) would make every reconnect attempt silently do nothing.
 	try {
-		eda.sys_WebSocket.close(WS_ID, undefined, undefined, extensionUuid);
+		closeBridgeSocket(extensionUuid, 'reconnect');
 	} catch { /* already closed */ }
 	scheduleReconnect(extensionUuid);
 }
@@ -505,7 +526,7 @@ function connect(extensionUuid: string): void {
 		if (!isConnected()) {
 			setConnecting(false);
 			try {
-				eda.sys_WebSocket.close(WS_ID, undefined, undefined, extensionUuid);
+				closeBridgeSocket(extensionUuid, 'connect timeout');
 			} catch { /* never opened */ }
 			scheduleReconnect(extensionUuid);
 		}
@@ -555,7 +576,7 @@ export function connectToMcpServers(extensionUuid: string): void {
 
 export function disconnectFromAllMcpServers(extensionUuid: string): void {
 	try {
-		eda.sys_WebSocket.close(WS_ID, undefined, undefined, extensionUuid);
+		closeBridgeSocket(extensionUuid, 'disconnect');
 	} catch { /* noop */ }
 	setConnected(false);
 	setConnecting(false);
@@ -622,7 +643,7 @@ function runHeartbeat(extensionUuid: string): void {
 	if (silenceMs >= DEAD_THRESHOLD_MS) {
 		setConnected(false);
 		try {
-			eda.sys_WebSocket.close(WS_ID, undefined, undefined, extensionUuid);
+			closeBridgeSocket(extensionUuid, 'heartbeat timeout');
 		} catch { /* already gone */ }
 		eda.sys_Message.showToastMessage(
 			'Lost connection to Claude bridge daemon — reconnecting...',

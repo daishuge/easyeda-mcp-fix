@@ -243,13 +243,28 @@ export function parseSchematic(
 ): SchematicModel {
 	const { lines: parsedLines, report: validation } = parseEschSource(source);
 
-	// maxId from HEAD
+	// Element-id high-water mark.
+	//
+	// HEAD carries a maxId field — but only on documents that have been written
+	// by a version of EasyEDA that emits it. Plenty of real documents have a bare
+	// HEAD like ["HEAD",{"originX":0,"originY":0,"version":"2"}]. Trusting HEAD
+	// alone then yields maxId = 0, SchematicWriter starts allocating at e1, and
+	// every new element collides with an existing one. EasyEDA rejects the whole
+	// upload with a bare "the format may be invalid", which points nowhere near
+	// the actual cause.
+	//
+	// So take HEAD as a hint and the document's own contents as the truth,
+	// mirroring how maxGgeId is already derived below.
 	let maxId = 0;
 	for (const line of parsedLines) {
 		if (line.kind !== 'known') continue;
 		if (line.data[0] !== 'HEAD') continue;
 		maxId = (line.data[1] as { maxId?: number })?.maxId ?? 0;
 		break;
+	}
+	for (const m of source.matchAll(/"e(\d+)"/g)) {
+		const n = Number(m[1]);
+		if (n > maxId) maxId = n;
 	}
 
 	// Parse symbols

@@ -29,6 +29,30 @@ import { editorTools } from './tools/editor-tools';
 import { fileManagerTools } from './tools/file-manager-tools';
 import { schemaTools } from './tools/schema-tools';
 
+/**
+ * Keep every handler response valid at the MCP boundary.
+ *
+ * Several EasyEDA APIs legitimately return undefined when an optional object
+ * does not exist. JSON.stringify(undefined) is also undefined, so handlers
+ * that wrapped it in a text block produced `{ type: "text" }` on the wire.
+ * The MCP SDK rejects that whole tool response because text is mandatory.
+ * Normalise the value here so one host API cannot poison the protocol.
+ */
+function normalizeResult(result: CallToolResult): CallToolResult {
+	if (!result || !Array.isArray(result.content)) {
+		throw new Error('Tool handler returned an invalid MCP result: content must be an array.');
+	}
+	return {
+		...result,
+		content: result.content.map((block) => {
+			if (block && block.type === 'text' && typeof (block as any).text !== 'string') {
+				return { ...block, text: (block as any).text == null ? 'null' : String((block as any).text) };
+			}
+			return block;
+		}),
+	};
+}
+
 interface RegistryEntry {
 	def: ToolDef;
 	descriptor: ToolDescriptor;
@@ -90,6 +114,6 @@ export class ToolRegistry {
 		if (!entry) {
 			throw new Error(`Unknown tool: ${name}`);
 		}
-		return entry.def.handler(args);
+		return normalizeResult(await entry.def.handler(args));
 	}
 }

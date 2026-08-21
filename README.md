@@ -1,8 +1,8 @@
 # easyeda-mcp-fix
 
 Bug-fix fork of the EasyEDA Pro MCP bridge. Resolves silent BOM wipes, dead
-copper to SMD pads and five-minute netlist hangs, hardened on a real board
-taken to fab.
+copper to SMD pads, five-minute netlist hangs, stale library overrides and
+extension/daemon version drift, hardened on real projects.
 
 Base: [`javawizard/easyeda-agent-mcp-server`](https://github.com/javawizard/easyeda-agent-mcp-server)
 (itself a fork of [`QuincySx/easyeda-agent-mcp-server`](https://github.com/QuincySx/easyeda-agent-mcp-server)).
@@ -12,7 +12,7 @@ Base: [`javawizard/easyeda-agent-mcp-server`](https://github.com/javawizard/easy
 The upstream `easyeda-agent-mcp-server` extension bridges Claude Code (and
 other MCP clients) to EasyEDA Pro, exposing the internal `eda.*` API as ~98
 MCP tools. Excellent design in the small, but during Splitflap Controller
-Board 3 bring-up (June 2026) six upstream bugs surfaced that turned
+Board 3 bring-up (June 2026) and later vibe-micro development exposed bugs that turned
 day-to-day workflows into data-loss risks:
 
 - A single `sch_modify_component` call on any parameter (just `x`, say)
@@ -26,8 +26,9 @@ day-to-day workflows into data-loss risks:
   rejected with nothing. Neither cache nor higher timeouts helped.
 
 Each turned out to have a specific root cause, not just a slow API, so the
-fixes below are deterministic rather than workarounds. All six were
-live-verified against Splitflap Board 3 taken to fab.
+fixes below are deterministic rather than workarounds. The original six were
+live-verified against Splitflap Board 3 taken to fab; the v1.5.2-v1.5.3 runtime
+fixes were verified in EasyEDA Pro 3.2.166 against vibe-micro P1.
 
 ## What's fixed
 
@@ -39,10 +40,24 @@ live-verified against Splitflap Board 3 taken to fab.
 | 4 | API-drawn tracks and arcs are electrically dead to their SMD pads. Clearance DRC passes; only a No-Connection check surfaces it. | EasyEDA stores the `layer` param verbatim (`"TopLayer"`); native SMD pads use numeric `layerId:1`; EasyEDA's connectivity test uses loose `==` so `"TopLayer" == 1` is false. | Central `layer` name → numeric `EPCB_LayerId` conversion on every `pcb.*` write path (`ws-client.ts` dispatch). Names or numbers both accepted. Unknown names throw. Covers line, arc, polyline, pour, fill, region, pad and `pcb_move_component`'s target-layer flip. |
 | 5 | `pcb_create_polyline_track` rejects every call as `Invalid polygon data`. Multi-corner routes have to be built from N individual `pcb_create_track` segments. | Handler passes a raw array where `pcb_PrimitivePolyline.create` expects an `IPCB_Polygon`; the fork's own tool documentation had the L-mode source order wrong (leading `L` token). | Handler wraps input via `pcb_MathPolygon.createPolygon`. Ergonomic `[{x, y}, ...]` point arrays now work. Source order corrected to `x1 y1 L x2 y2 ...` per `TPCB_PolygonSourceArray` JSDoc; pour/fill/region tool descriptions fixed too. |
 | 6 | Schematic-editing library computes pin world coordinates wrongly for mirrored components (`flip=1`). Downstream `addNetport` / `addSeriesResistor` / `addPowerSymbol` write at those wrong coordinates. | `schematic-reader.ts` pin resolution never consulted `comp.flip`. | Mirror about local Y before rotate (matching the verified `geometry.ts` convention), plus pin-angle flip (`θ → 180 − θ`, normalised to `[0, 360)`). Regression coverage in `tests/schematic-reader-flip.test.ts`. |
+| 7 | `sch_create_net_flag` / `sch_create_net_port` fails before placement with `获取器件详情失败`. | The extension pushed hard-coded library UUIDs on every call; those UUIDs had gone stale. | Use EasyEDA's current default device when no override is requested. An explicit stale override now degrades to the default and returns a warning instead of aborting placement. |
+| 8 | A newly created schematic component looks normal but is absent from connectivity, DRC and BOM. | EasyEDA may return it with an empty `uniqueId`, which the netlist engine silently ignores. | Allocate the next document-local `ggeN` ID immediately after creation through the metadata-preserving modify path. |
+| 9 | Optional library lookups that find nothing fail MCP response validation instead of returning “not found”. | `JSON.stringify(undefined)` produces `undefined`, leaving a text content block without its required `text` field. | The extension transmits an explicit `null`; the daemon also normalises every handler result at the MCP boundary as defence in depth. |
+| 10 | Source changes appear rebuilt, but EasyEDA keeps executing an old extension bundle. | Restarting the bridge daemon reloads only daemon code; the installed `.eext` is stored separately in EasyEDA's IndexedDB. Same-version imports are ignored. | The extension reports its UUID/version in `server_info`; `bridge_restart` explicitly states that it cannot reload `.eext`; extension changes require a version bump, install and live-version readback. |
+| 11 | Importing an extension update can abort with browser `InvalidAccessError` for close code `0`. | EasyEDA 3.2.166 forwards an omitted close code as numeric zero, which the browser WebSocket API rejects. | Every extension shutdown/reconnect path now sends normal close code `1000` and a non-empty reason. |
+| 12 | Bridge tests fail whenever the real daemon is running on Windows. | Tests set a temporary state directory, but the Windows transport still used the single production named pipe. | `EDA_BRIDGE_SOCKET_PATH` allows a unique per-test pipe; POSIX-only socket-file inode tests are skipped on Windows. |
+| 13 | Changing only a schematic part's designator can silently change its rotation (observed `270 → 90`); `sch_modify_component` misleadingly accepts net ports and then fails inside the SDK. | `PrimitiveComponent.modify()` reserializes omitted placement fields, while EasyEDA only permits this modify API for `componentType=part`. | Snapshot and merge placement/display fields in both daemon and extension. The daemon guard protects live sessions during `.eext` version skew. Net ports/flags now fail early with a delete-and-recreate recovery path. |
+| 14 | EasyEDA Pro 3.2.166 standalone rejects legacy `.epro` imports for both new and existing projects, despite accepting the archive at the API boundary. | The runtime's current importer expects `.epro2` for the proven existing-project path; failing calls previously surfaced only a generic import error. | Keep attempting `.epro` unchanged for forward compatibility, but when that exact runtime call fails, append an actionable `.epro2` recovery path. `.epro2` failures and local file errors remain untouched. |
+| 15 | `sch_modify_wire` reports success and its wrapper readback looks changed, but save/reopen restores the old path. | The SDK wrapper flattened child `LINE` records into `line`, while `modify()` failed to persist split/grown/shrunk runtime children. | Rewrite the owning runtime `WIRE`/`LINE` source transactionally, preserve style and blank `NET` metadata, verify geometry/NET/style from immediate source readback, and restore the exact preimage if verification fails. |
+| 16 | Source-level `POUR` records load and save, but their copper fill can remain stale or empty, so connectivity and DRC disagree with the declared plane. | EasyEDA stores the editable pour boundary and the generated `POURED` fill as separate runtime primitives; loading source does not force a native rebuild. | `pcb_rebuild_pours` finds the target document's pours, calls the native rebuild path, and reports requested/rebuilt/empty/failed counts. The vibe-micro T11 acceptance rebuilt four of four pours with zero empty or failed fills. |
+| 17 | The Windows bridge daemon disappears roughly five seconds after a client connects, or a second launch silently replaces the production named pipe. | Windows named pipes do not have stable POSIX inode semantics, and binding a new pipe name does not provide the Unix-domain-socket singleton guarantee. | Skip inode monitoring for named pipes and use a PID/liveness singleton gate before binding on Windows. The full bridge suite now passes with the production daemon running: 140 tests, 138 pass, 0 fail, two POSIX-only skips. |
 
-All six live-verified on Splitflap Controller Board 3: DRC returns zero,
+The original six were live-verified on Splitflap Controller Board 3: DRC returns zero,
 connectivity queries return real nets in under a second, and the numeric
-layer id is round-tripped through `pcb_get_primitives_by_id`.
+layer id is round-tripped through `pcb_get_primitives_by_id`. The v1.5.2-v1.5.5
+runtime was separately proven by `server_info`, real create/delete GND flag
+probes on vibe-micro P1, a designator-only rotation-preservation probe, native
+four-pour rebuild, and saved-source readback with no probe residue.
 
 ## Not fixed (yet)
 
@@ -76,7 +91,7 @@ and the extension's external interaction permission must be enabled).
 git clone https://github.com/sheares/easyeda-mcp-fix.git
 cd easyeda-mcp-fix
 npm install
-npm test              # 84 tests
+npm test              # 140 tests (two POSIX-only skips on Windows)
 npm run build         # produces build/dist/easyeda-agent-mcp-server_vN.N.N.eext
 ```
 
@@ -84,9 +99,11 @@ Then in EasyEDA Pro:
 
 1. **Settings → Extensions → Install** the built `.eext` from
    `build/dist/`.
-2. Open the extension's page, tick **Allow interactive with external**
-   and **Show at header menu**.
-3. Click **Claude → Connect Claude** from the header menu.
+2. The extension auto-connects on startup. Confirm `server_info` reports the
+   expected `extensionVersion`; do not infer installation from a successful build.
+3. **Allow interactive with external** is optional in the default Origin-trust
+   mode and mandatory only for `EDA_WS_AUTH=require`. Header-menu rendering is
+   not required for auto-connect on LCEDA 3.x.
 
 Point your MCP client (Claude Code or otherwise) at the
 `easyeda-agent-mcp-server` binary in `dist/mcp-server/`. The bridge
@@ -95,7 +112,8 @@ daemon is spawned automatically on first tool call and listens on
 
 Same-version reinstalls are a no-op in EasyEDA Pro. Bump the version in
 `extension.json` before rebuilding if you want your changes to take
-effect.
+effect. `bridge_restart` reloads only `dist/bridge-daemon`; it never reloads
+the installed `.eext` bundle.
 
 ## Provenance
 
@@ -144,7 +162,14 @@ Two tool families are worth calling out for high-throughput workflows:
 - **`document_save_to_file` / `document_load_from_file`** do the same via
   local files (avoids MCP payload size limits).
 - **`project_export_file` / `project_import_file`** read and write
-  entire `.epro` projects as ZIP archives.
+  entire `.epro` / `.epro2` projects as ZIP archives. Some standalone
+  runtimes reject legacy `.epro` imports; the import error then explains the
+  `.epro2` existing-project recovery path without pre-emptively blocking
+  `.epro` on runtimes that still accept it.
+- **`project_open`** opens a project by UUID through EasyEDA's project-level
+  API, which is useful for replacing a stale editor view after an import.
+  `editor_open_document` also accepts an optional `projectUuid` to open the
+  project first when an MCP client still has an older cached tool list.
 - **`sch_export_bom`** returns the schematic-side BOM as parsed rows
   (the source of truth for supplier metadata), handy for verifying BOM
   integrity after batch edits.

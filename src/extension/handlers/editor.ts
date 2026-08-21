@@ -16,6 +16,13 @@ function stripBloat(obj: any): any {
 	return obj;
 }
 
+async function openProjectByUuid(projectUuid: string): Promise<void> {
+	const success = await eda.dmt_Project.openProject(projectUuid);
+	if (!success) {
+		throw new Error(`Failed to open EasyEDA project ${projectUuid}`);
+	}
+}
+
 // Screenshot/image capture is NOT implemented. As of 2026-03-15, all three
 // candidate EasyEDA Pro APIs fail in the web app:
 //   - sch_ManufactureData.getExportDocumentFile() — hangs forever (never resolves),
@@ -33,6 +40,11 @@ export const editorHandlers: Record<string, (params: Record<string, any>) => Pro
 			eda.dmt_SelectControl.getCurrentDocumentInfo(),
 		]);
 		return { project: stripBloat(project), currentDocument: currentDoc };
+	},
+
+	'editor.project.open': async (params) => {
+		await openProjectByUuid(params.projectUuid);
+		return { success: true, projectUuid: params.projectUuid };
 	},
 
 	'editor.getCurrentDocument': async () => {
@@ -67,6 +79,9 @@ export const editorHandlers: Record<string, (params: Record<string, any>) => Pro
 	},
 
 	'editor.openDocument': async (params) => {
+		if (params.projectUuid) {
+			await openProjectByUuid(params.projectUuid);
+		}
 		return eda.dmt_EditorControl.openDocument(params.documentUuid);
 	},
 

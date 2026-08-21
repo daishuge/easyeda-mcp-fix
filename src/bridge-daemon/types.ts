@@ -11,6 +11,8 @@ import type { CallToolResult } from './protocol';
 export interface InstanceInfo {
 	instanceId: string;
 	connectedAt: number;
+	extensionUuid?: string;
+	extensionVersion?: string;
 	projectName?: string;
 	currentDocument?: string;
 	documentType?: string;

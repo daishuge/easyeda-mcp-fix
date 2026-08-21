@@ -27,6 +27,29 @@ export const pourFillHandlers: Record<string, (params: Record<string, any>) => P
 		);
 	},
 
+	'pcb.rebuild.pours': async (params) => {
+		const pours = await eda.pcb_PrimitivePour.getAll(params.net, params.layer, params.primitiveLock);
+		let rebuiltCount = 0;
+		let emptyCount = 0;
+		const failures: Array<{ index: number; message: string }> = [];
+		for (let index = 0; index < pours.length; index += 1) {
+			try {
+				const copper = await pours[index].rebuildCopperRegion();
+				if (copper) rebuiltCount += 1;
+				else emptyCount += 1;
+			} catch (error) {
+				failures.push({ index, message: error instanceof Error ? error.message : String(error) });
+			}
+		}
+		return {
+			requestedCount: pours.length,
+			rebuiltCount,
+			emptyCount,
+			failedCount: failures.length,
+			failures,
+		};
+	},
+
 	'pcb.modify.pour': async (params) => {
 		return eda.pcb_PrimitivePour.modify(params.primitiveId, params.property);
 	},

@@ -15,6 +15,18 @@ export function editorTools(ctx: ToolContext): ToolDef[] {
 		},
 
 		{
+			name: 'project_open',
+			description: 'Open an EasyEDA Pro project by UUID using the project-level API. Use this after importing or modifying a project when the currently open editor still holds a stale in-memory copy.',
+			inputShape: withInstanceParam({
+				projectUuid: z.string().min(1).describe('The UUID of the EasyEDA project to open'),
+			}),
+			handler: async ({ projectUuid, instance_id }) => {
+				const result = await ctx.sendToExtension('editor.project.open', { projectUuid, instance_id });
+				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+			},
+		},
+
+		{
 			name: 'editor_get_current_document',
 			description: 'Get detailed info about the currently focused document. For schematic pages, includes parent schematic info. For PCBs, includes associated board info.',
 			inputShape: withInstanceParam({}),
@@ -26,12 +38,18 @@ export function editorTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'editor_open_document',
-			description: 'Open/navigate to a specific document by UUID. Works for schematic page UUIDs, PCB UUIDs, and panel UUIDs.',
+			description: 'Open/navigate to a specific document by UUID. Works for schematic page UUIDs, PCB UUIDs, and panel UUIDs. Optionally provide projectUuid to open or reload that project first; this compatibility path is useful when project_open is not yet visible in a client\'s cached tool list.',
 			inputShape: withInstanceParam({
 				documentUuid: z.string().describe('The UUID of the document to open'),
+				projectUuid: z.string().min(1).optional().describe('Optional project UUID to open before the document'),
 			}),
-			handler: async ({ documentUuid, instance_id }) => {
-				const result = await ctx.sendToExtension('editor.openDocument', { documentUuid, instance_id });
+			handler: async ({ documentUuid, projectUuid, instance_id }) => {
+				const projectContext = projectUuid ? { projectUuid } : {};
+				const result = await ctx.sendToExtension('editor.openDocument', {
+					documentUuid,
+					...projectContext,
+					instance_id,
+				});
 				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
 			},
 		},

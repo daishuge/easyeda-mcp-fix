@@ -137,7 +137,9 @@ export function schWriteTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'sch_modify_component',
-			description: 'Modify properties of a schematic component (position, rotation, designator, etc.)',
+			description: `Modify properties of a schematic part (position, rotation, designator, etc.).
+This tool is for componentType=part only. EasyEDA rejects PrimitiveComponent.modify() for net ports and net flags; recreate those with sch_delete_component plus sch_create_net_port/sch_create_net_flag instead.
+Before modifying, the daemon snapshots every placement/display field that EasyEDA otherwise rewrites when it is omitted. A designator-only change therefore cannot silently rotate or move the part.`,
 			inputShape: withDocumentParam({
 				primitiveId: z.string().describe('The component primitive ID'),
 				x: z.number().optional().describe('New X coordinate'),
@@ -155,6 +157,35 @@ export function schWriteTools(ctx: ToolContext): ToolDef[] {
 				supplierId: z.string().nullable().optional().describe('Supplier part number (e.g. LCSC C-number)'),
 			}),
 			handler: async ({ primitiveId, instance_id, document, ...property }) => {
+				// PrimitiveComponent.modify() is destructive for omitted fields. The
+				// extension has its own guard, but snapshot here as well so a freshly
+				// rebuilt daemon protects users even while EasyEDA still has an older
+				// .eext installed. This also makes the three-layer runtime boundary
+				// fail-safe instead of relying on perfectly synchronized upgrades.
+				const beforeRaw = await ctx.sendToExtension('sch.component.get', {
+					primitiveIds: [primitiveId],
+					skipNetlist: true,
+					instance_id,
+					document,
+				});
+				const before = Array.isArray(beforeRaw) ? beforeRaw[0] : beforeRaw;
+				if (!before) throw new Error(`Schematic component "${primitiveId}" was not found`);
+				if (before.componentType && before.componentType !== 'part') {
+					throw new Error(
+						`sch_modify_component supports componentType=part only; "${primitiveId}" is ${before.componentType}. ` +
+						'Recreate net ports/flags with sch_delete_component plus sch_create_net_port/sch_create_net_flag.',
+					);
+				}
+				const preserveFields = [
+					'x', 'y', 'rotation', 'mirror', 'addIntoBom', 'addIntoPcb',
+					'designator', 'name', 'uniqueId', 'manufacturer', 'manufacturerId',
+					'supplier', 'supplierId',
+				] as const;
+				for (const key of preserveFields) {
+					if ((property as Record<string, any>)[key] === undefined && before[key] !== undefined) {
+						(property as Record<string, any>)[key] = before[key];
+					}
+				}
 				const result = await ctx.sendToExtension('sch.component.modify', { primitiveId, property, instance_id, document });
 				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
 			},
@@ -164,6 +195,7 @@ export function schWriteTools(ctx: ToolContext): ToolDef[] {
 			name: 'sch_swap_supplier_part',
 			description: `Bulk-swap supplier metadata on schematic components matching a filter.
 Uses the same bug-1 metadata guard as sch_modify_component: unspecified fields (otherProperty, uniqueId, position, symbol, etc.) are preserved via a snapshot-and-merge round trip, so a swap that only touches supplierId doesn't wipe the rest of the BOM row.
+USE THIS ONLY FOR EQUIVALENT PARTS — same value, different brand/part number. It rewrites supplier fields and deliberately does NOT touch Value, LCSC Part Name, Description or the symbol, so swapping to a part with different parameters (22Ω -> 0Ω, 10V -> 50V, 0402 -> 0805) produces a component whose BOM row and whose on-canvas value disagree, and no netlist or DRC check can detect that. A guard refuses such a swap; to genuinely change a part, delete the component and place the new one with sch_create_component, then restore its designator and uniqueId. Note the guard compares Value only — it cannot see a footprint change, so verify the package yourself.
 Typical uses: rotate to a cheaper LCSC alt (match: {supplierId: "C25804"}, replace: {supplierId: "C17414", manufacturerId: "..."}), or bulk-tag a designator prefix (match: {designator: "R*"}, replace: {manufacturer: "YAGEO"}).
 match: filter fields with the same semantics as read-tool filter — exact string, ["a","b"] OR-array, or "prefix*" glob. Any component field is accepted (designator, supplierId, manufacturerId, manufacturer, ...).
 replace: at least one of supplierId, manufacturerId, manufacturer, supplier.
@@ -184,6 +216,12 @@ Returns { dryRun, swappedCount, swapped:[{primitiveId, designator, page, before,
 					.describe('Supplier metadata to overwrite on matched components. At least one field required.'),
 				allSchematicPages: z.boolean().optional().describe('Walk all schematic pages (defaults to active page only)'),
 				dryRun: z.boolean().optional().describe('If true, return matches with before/after but do not modify. Recommended for first pass.'),
+				allowParameterChange: z
+					.boolean()
+					.optional()
+					.describe(
+						'Escape hatch for the different-Value guard. Off by default: if the replacement part has a different Value than a matched component, the whole swap is refused, because preserving otherProperty would leave the schematic displaying the old value while the BOM orders the new part. Set true only when you deliberately want supplier metadata rewritten while keeping the existing value text.',
+					),
 			}),
 			handler: async (params) => {
 				const result = await ctx.sendToExtension('sch.component.swapSupplierPart', params);

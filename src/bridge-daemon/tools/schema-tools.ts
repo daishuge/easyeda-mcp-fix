@@ -91,6 +91,34 @@ export function skippedReport(reason: string, docType: 'esch' | 'esym' | 'other'
 }
 
 /**
+ * Does this source use the newline-delimited JSON-array form the schema models?
+ *
+ * EasyEDA has two on-the-wire representations of the same document and they are
+ * not interchangeable:
+ *
+ *   - Archive form, found inside .epro members:  ["COMPONENT","e1",...]
+ *     One JSON array per line. This is what src/lib parses and what the Zod
+ *     schema describes.
+ *   - Runtime form, returned by getDocumentSource / accepted by
+ *     setDocumentSource:  {"type":"DOCHEAD"}||{"docType":"SCH_PAGE",...}|
+ *     Pipe-delimited records with rich JSON objects.
+ *
+ * Running the archive-form schema over runtime-form source marks every single
+ * line invalid. Since uploads default to validate='strict', that used to abort
+ * the upload outright — which made document_load_from_file look broken for all
+ * schematics, including a byte-identical round-trip of the app's own output.
+ * Sniff the form first and only validate what the schema actually covers.
+ */
+function looksLikeArchiveForm(source: string): boolean {
+	for (const line of source.split('\n')) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		return trimmed.startsWith('[');
+	}
+	return false;
+}
+
+/**
  * Run validation for a document of the given type. Schematic and PCB documents
  * parse against their respective schemas; other types return a skipped report.
  */
@@ -99,10 +127,18 @@ export async function validateByDocType(
 	docType: number | undefined,
 	context: { projectUuid?: string; documentUuid?: string },
 ): Promise<ValidationReport> {
-	if (docType === SCHEMATIC_DOC_TYPE) {
+	const isSchematic = docType === SCHEMATIC_DOC_TYPE;
+	const isPcb = docType === PCB_DOC_TYPE;
+	if ((isSchematic || isPcb) && !looksLikeArchiveForm(source)) {
+		return skippedReport(
+			"source is in EasyEDA's runtime document form (pipe-delimited records), not the newline-delimited JSON-array archive form the schema covers — nothing to validate against",
+			isSchematic ? 'esch' : 'other',
+		);
+	}
+	if (isSchematic) {
 		return validateSchematicSource(source, context);
 	}
-	if (docType === PCB_DOC_TYPE) {
+	if (isPcb) {
 		return validatePcbSource(source, context);
 	}
 	return skippedReport(`no schema for documentType=${docType ?? 'unknown'}`);

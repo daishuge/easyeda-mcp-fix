@@ -7,6 +7,7 @@ const RULE_CONFIG_HANDLERS: Record<string, string> = {
 	get_by_name: 'pcb.drc.getRuleConfigByName',
 	get_all: 'pcb.drc.getAllRuleConfigs',
 	save: 'pcb.drc.saveRuleConfig',
+	overwrite_current: 'pcb.drc.overwriteCurrentRuleConfig',
 	rename: 'pcb.drc.renameRuleConfig',
 	delete: 'pcb.drc.deleteRuleConfig',
 	get_default_name: 'pcb.drc.getDefaultRuleConfigName',
@@ -61,20 +62,24 @@ export function pcbDrcTools(ctx: ToolContext): ToolDef[] {
 - get_by_name: get config by name (configurationName)
 - get_all: get all configs (includeSystem optional)
 - save: save config (ruleConfiguration, configurationName; allowOverwrite optional)
+- overwrite_current: overwrite the current PCB's active rule values (ruleConfiguration only). If get_by_name returned { name, config }, pass only its .config object; do not pass the outer wrapper. This action cannot select or name a configuration.
 - rename: rename config (originalName, newName)
 - delete: delete config (configurationName)
 - get_default_name: get default config name
 - set_default: set as default (configurationName)
-Warning (upstream EDA bug, pro-api-sdk issue #34): saved rule changes read back correctly but do NOT affect pour reflow until the PCB document is closed and reopened. Reopen the document before rebuilding pours.`,
+Warning: overwrite_current is destructive and immediately replaces the open PCB's current rule values. If the current rule is a system template, EasyEDA may create an automatically named custom configuration; if it is already custom, EasyEDA may preserve that existing name. This action does not select configurationName. Also, due to upstream pro-api-sdk issue #34, saved or overwritten rule changes can read back correctly without affecting pour reflow until the PCB document is closed and reopened. Reopen the document before rebuilding pours.`,
 			inputShape: withDocumentParam({
 				action: z
 					.enum([
-						'get_current_name', 'get_by_name', 'get_all', 'save',
+						'get_current_name', 'get_by_name', 'get_all', 'save', 'overwrite_current',
 						'rename', 'delete', 'get_default_name', 'set_default',
 					])
 					.describe('Action to perform'),
 				configurationName: z.string().optional().describe('Config name'),
-				ruleConfiguration: z.record(z.string(), z.any()).optional().describe('Rule config object (for save)'),
+				ruleConfiguration: z
+					.record(z.string(), z.any())
+					.optional()
+					.describe('Inner rule config object for save or overwrite_current; when get_by_name returns {name, config}, pass only .config'),
 				allowOverwrite: z.boolean().optional().describe('Allow overwrite (for save)'),
 				includeSystem: z.boolean().optional().describe('Include system configs (for get_all)'),
 				originalName: z.string().optional().describe('Current name (for rename)'),
