@@ -421,6 +421,53 @@ test('new schematic components receive a non-empty unique id', async () => {
 	}
 });
 
+test('new schematic components keep the requested rotation when EasyEDA reads back a different one', async () => {
+	const originalEda = (globalThis as any).eda;
+	// Simulates EasyEDA Pro 3.2.166: create(rotation 270) stores/reads back 90.
+	const stored: Record<string, any> = { primitiveId: 'part-r', uniqueId: '', x: 400, y: 300, rotation: 90, mirror: false };
+	const modifies: Array<Record<string, any>> = [];
+	try {
+		(globalThis as any).eda = {
+			sch_PrimitiveComponent: {
+				create: async () => ({ ...stored, rotation: 270 }),
+				getAll: async () => [{ uniqueId: 'gge1' }],
+				get: async () => ({ ...stored }),
+				modify: async (_id: string, property: Record<string, any>) => {
+					modifies.push(property);
+					Object.assign(stored, property);
+					return { ...stored };
+				},
+			},
+		};
+		const result = await schComponentHandlers['sch.component.create']({ component: {}, x: 400, y: 300, rotation: 270 });
+		assert.equal(modifies[0].rotation, 270, 'uniqueId write must carry the requested rotation, not the snapshot');
+		assert.equal(result.uniqueId, 'gge2');
+		assert.equal(result.rotation, 270);
+		assert.equal(result.warning, undefined);
+	} finally {
+		(globalThis as any).eda = originalEda;
+	}
+});
+
+test('new schematic components report a placement that cannot be corrected', async () => {
+	const originalEda = (globalThis as any).eda;
+	try {
+		(globalThis as any).eda = {
+			sch_PrimitiveComponent: {
+				create: async () => ({ primitiveId: 'part-s', uniqueId: 'gge5', x: 0, y: 0, rotation: 180 }),
+				getAll: async () => [],
+				get: async () => ({ primitiveId: 'part-s', uniqueId: 'gge5', x: 0, y: 0, rotation: 0 }),
+				modify: async (_id: string, property: Record<string, any>) => ({ primitiveId: 'part-s', ...property, rotation: 0 }),
+			},
+		};
+		const result = await schComponentHandlers['sch.component.create']({ component: {}, x: 0, y: 0, rotation: 180 });
+		assert.equal(result.rotation, 0);
+		assert.match(result.warning, /rotation: requested 180, stored 0/);
+	} finally {
+		(globalThis as any).eda = originalEda;
+	}
+});
+
 test('sch_modify_component preserves placement when only the designator changes', async () => {
 	const calls: Array<{ method: string; params: Record<string, any> }> = [];
 	const registry = new ToolRegistry(makeContext({

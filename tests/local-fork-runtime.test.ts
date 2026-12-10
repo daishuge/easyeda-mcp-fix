@@ -19,7 +19,7 @@ test('local fork metadata uses a distinct valid UUID and synchronized version', 
 	assert.match(config.uuid, /^[a-f0-9]{32}$/);
 	assert.notEqual(config.uuid, '0d3d35b927d9451ba42c527576079161');
 	assert.equal(config.displayName, 'Cameron EasyEDA MCP');
-	assert.equal(config.version, '1.7.0');
+	assert.equal(config.version, '1.7.1');
 });
 
 test('runtime info reflects actual extension registry and embedded identity', () => {

@@ -1,6 +1,6 @@
 {
 	"name": "cameron-easyeda-mcp",
-	"version": "1.7.0",
+	"version": "1.7.1",
 	"description": "Bug-fix fork of the EasyEDA Pro MCP bridge. Resolves silent BOM wipes, dead copper to SMD pads and five-minute netlist hangs.",
 	"private": true,
 	"license": "MIT",

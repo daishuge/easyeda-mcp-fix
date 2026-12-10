@@ -1,7 +1,7 @@
 # Cameron EasyEDA MCP
 
 Maintained local extension fork: UUID `c875c7010e3047cab0e33fcf3fa6451f`, version
-1.7.0 (our 1.5.19 fork merged with upstream `sheares/easyeda-mcp-fix` 1.6.9). This distinct identity isolates normal installation from malformed
+1.7.1 (our 1.5.19 fork merged with upstream `sheares/easyeda-mcp-fix` 1.6.9). This distinct identity isolates normal installation from malformed
 storage left under the historical upstream UUID; it does not edit or repair that database.
 
 Bug-fix fork of the EasyEDA Pro MCP bridge. Resolves silent BOM wipes, dead
@@ -64,6 +64,7 @@ fixes were verified in EasyEDA Pro 3.2.166 against vibe-micro P1.
 | 24 | Region `ruleType`, via `viaType` and fill `fillMode` names were stored verbatim (regions saved an empty rule); fill/region replies echoed values EasyEDA did not keep. | Same dead-string bug as #4, for other enums; the SDK reply is the request, not the stored primitive. | Names convert to the numeric enum (unknown layer or enum names are plain errors); fill and region results are read back from the board with a `notApplied` list. |
 | 25 | A malformed rule configuration could corrupt EasyEDA's rule-config preference and hang Design Rules in every project. | `saveRuleConfiguration` accepts hand-built objects and fails half-way. | Structural guard on `save` and `overwrite_current` (empty categories/groups and rule sets without `editName` refused, `{config,name}` unwrapped); a failed write checks the stored list and returns repair steps. |
 | 26 | Bulk supplier swaps silently missed templated fields and had no backup; a forced netlist refresh could return the pre-edit fetch. | Matching used raw `={...}` values; the in-flight netlist promise was shared regardless of edits. | Swaps match resolved values (raw values are still what is written), snapshot the document or project first, and keep our different-Value guard. Netlist fetches carry a generation counter. Connectivity pin sweeps run at most 12 at a time. |
+| 27 | `sch_create_component` with `rotation: 270` reports 270 but the part is stored at 90 on EasyEDA Pro 3.2.166. | The create call echoes the request; the post-create `uniqueId` write then re-wrote the wrong snapshot rotation. | The `uniqueId` write carries the requested x/y/rotation/mirror, the part is read back after create, one corrective modify is attempted, and any remaining mismatch is returned as a warning. Live-verified 2026-12-10 on 3.2.166 (v1.7.1). |
 
 The original six were live-verified on Splitflap Controller Board 3: DRC returns zero,
 connectivity queries return real nets in under a second, and the numeric
@@ -145,7 +146,7 @@ git clone https://github.com/sheares/easyeda-mcp-fix.git
 cd easyeda-mcp-fix
 npm install
 npm test              # serial by default; see the focused memory-limited command below
-npm run build         # produces build/dist/cameron-easyeda-mcp_v1.7.0.eext
+npm run build         # produces build/dist/cameron-easyeda-mcp_v1.7.1.eext
 npm run smoke         # after a build: starts the bundled server and a temp-dir bridge
 ```
 

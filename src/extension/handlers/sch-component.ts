@@ -139,7 +139,7 @@ const SCHEMATIC_COMPONENT_PRESERVE_FIELDS = [
  * allocate the next one. The write goes through preserveMetadataOnModify so
  * that setting uniqueId cannot clear supplier/otherProperty fields.
  */
-async function ensureUniqueId(created: any): Promise<any> {
+async function ensureUniqueId(created: any, placement: Record<string, any> = {}): Promise<any> {
 	if (!created?.primitiveId || created.uniqueId) return created;
 
 	const raw = await eda.sch_PrimitiveComponent.getAll(undefined, false);
@@ -156,7 +156,11 @@ async function ensureUniqueId(created: any): Promise<any> {
 			schPrimitiveApi,
 			SCHEMATIC_COMPONENT_PRESERVE_FIELDS,
 			created.primitiveId,
-			{ uniqueId },
+			// The caller's requested placement wins over the post-create
+			// snapshot: on EasyEDA Pro 3.2.166 a part created at rotation 270
+			// reads back as 90 immediately after create(), and re-writing that
+			// snapshot would bake the wrong orientation in.
+			{ ...placement, uniqueId },
 		);
 	} catch (err: any) {
 		// Never fail the create over this — report it so the caller can set the
@@ -165,6 +169,68 @@ async function ensureUniqueId(created: any): Promise<any> {
 		return withWarning(created, `Component was created but could not be given a Unique ID (${err?.message ?? err}). It will be ignored by the netlist until one is set via sch_modify_component.`);
 	}
 	return { ...created, uniqueId };
+}
+
+const PLACEMENT_KEYS = ['x', 'y', 'rotation', 'mirror'] as const;
+
+function requestedPlacement(params: Record<string, any>): Record<string, any> {
+	const placement: Record<string, any> = {};
+	for (const key of PLACEMENT_KEYS) {
+		if (params[key] !== undefined && params[key] !== null) placement[key] = params[key];
+	}
+	return placement;
+}
+
+function normaliseAngle(value: unknown): number {
+	const n = Number(value);
+	return Number.isFinite(n) ? ((n % 360) + 360) % 360 : NaN;
+}
+
+function placementMismatches(actual: any, placement: Record<string, any>): string[] {
+	const out: string[] = [];
+	for (const key of PLACEMENT_KEYS) {
+		if (placement[key] === undefined) continue;
+		const want = placement[key];
+		const got = actual?.[key];
+		if (got === undefined) continue;
+		const same = key === 'rotation'
+			? normaliseAngle(got) === normaliseAngle(want)
+			: key === 'mirror' ? Boolean(got) === Boolean(want) : Number(got) === Number(want);
+		if (!same) out.push(`${key}: requested ${want}, stored ${got}`);
+	}
+	return out;
+}
+
+/**
+ * Read the created part back and make sure the stored placement matches what
+ * the caller asked for. create()'s own return value echoes the request, so it
+ * cannot be trusted as proof. One corrective metadata-preserving modify is
+ * attempted; a remaining mismatch is reported as a warning, never hidden.
+ */
+async function verifyCreatedPlacement(created: any, placement: Record<string, any>): Promise<any> {
+	if (!created?.primitiveId || Object.keys(placement).length === 0) return created;
+	const readBack = async () => {
+		const raw = await eda.sch_PrimitiveComponent.get([created.primitiveId]);
+		return Array.isArray(raw) ? raw[0] : raw;
+	};
+	try {
+		let actual = await readBack();
+		if (!actual) return created;
+		if (placementMismatches(actual, placement).length > 0) {
+			const fix: Record<string, any> = { ...placement };
+			if (created.uniqueId) fix.uniqueId = created.uniqueId;
+			await preserveMetadataOnModify(schPrimitiveApi, SCHEMATIC_COMPONENT_PRESERVE_FIELDS, created.primitiveId, fix);
+			actual = await readBack();
+		}
+		const remaining = placementMismatches(actual, placement);
+		const merged = { ...created };
+		for (const key of PLACEMENT_KEYS) if (actual?.[key] !== undefined) merged[key] = actual[key];
+		return remaining.length > 0
+			? withWarning(merged, `Component placement differs from the request after create (${remaining.join('; ')}). Fix it with sch_modify_component.`)
+			: merged;
+	} catch (err: any) {
+		return withWarning(created, `Component was created but its placement could not be read back (${err?.message ?? err}).`);
+	}
 }
 
 export const schComponentHandlers: Record<string, (params: Record<string, any>) => Promise<any>> = {
@@ -179,9 +245,11 @@ export const schComponentHandlers: Record<string, (params: Record<string, any>) 
 			params.addIntoBom,
 			params.addIntoPcb,
 		);
-		const withId = await ensureUniqueId(result);
+		const placement = requestedPlacement(params);
+		const withId = await ensureUniqueId(result, placement);
+		const verified = await verifyCreatedPlacement(withId, placement);
 		invalidateNetlistCache();
-		return withId;
+		return verified;
 	},
 
 	'sch.component.createNetFlag': async (params) => {
