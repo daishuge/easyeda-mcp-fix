@@ -1,4 +1,5 @@
 import { confirmedFootprintDeletion } from '../../lib/footprint-delete-guard';
+import { BridgeUserError } from '../diag';
 
 export const libraryHandlers: Record<string, (params: Record<string, any>) => Promise<any>> = {
 	'lib.device.search': async (params) => {
@@ -86,7 +87,17 @@ export const libraryHandlers: Record<string, (params: Record<string, any>) => Pr
 	},
 
 	'lib.symbol.openInEditor': async (params) => {
-		return eda.lib_Symbol.openInEditor(params.symbolUuid, params.libraryUuid, params.splitScreenId);
+		const result = await eda.lib_Symbol.openInEditor(params.symbolUuid, params.libraryUuid, params.splitScreenId);
+		// The SDK returns `false` (no throw, no tab) when it will not open the
+		// symbol, which in the field includes every system-library symbol.
+		// Surface that as an error instead of a bare boolean the caller then
+		// tries to use as a tabId.
+		if (typeof result !== 'string' || result.length === 0) {
+			throw new BridgeUserError(
+				`EDA Pro refused to open symbol ${params.symbolUuid} (library ${params.libraryUuid}) in the editor (returned ${JSON.stringify(result)}). System-library symbols cannot be opened this way; copy the symbol into a personal or project library first (lib_symbol_copy) and open that copy.`,
+			);
+		}
+		return result;
 	},
 
 	'lib.symbol.updateDocumentSource': async (params) => {
@@ -116,11 +127,14 @@ export const libraryHandlers: Record<string, (params: Record<string, any>) => Pr
 	},
 
 	'lib.footprint.openInEditor': async (params) => {
-		return eda.lib_Footprint.openInEditor(
-			params.footprintUuid,
-			params.libraryUuid,
-			params.splitScreenId,
-		);
+		const result = await eda.lib_Footprint.openInEditor(params.footprintUuid, params.libraryUuid, params.splitScreenId);
+		// Same contract as lib.symbol.openInEditor: a non-string result means EDA Pro would not open it.
+		if (typeof result !== 'string' || result.length === 0) {
+			throw new BridgeUserError(
+				`EDA Pro refused to open footprint ${params.footprintUuid} (library ${params.libraryUuid}) in the editor (returned ${JSON.stringify(result)}). System-library footprints cannot be opened this way; copy the footprint into a personal or project library first and open that copy.`,
+			);
+		}
+		return result;
 	},
 
 	'lib.footprint.updateDocumentSource': async (params) => {

@@ -2,11 +2,13 @@ import esbuild from 'esbuild';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import * as pkg from '../package.json';
 
 // Hash exact inputs, including paths, so same-version rebuilds remain distinguishable.
 function extensionSourceBuildTag(): string {
 	const root = path.resolve(__dirname, '..');
-	const files = ['extension.json', 'config/esbuild.prod.ts'];
+	// auth-mac.ts lives under the daemon but is bundled into the extension (D1).
+	const files = ['extension.json', 'config/esbuild.prod.ts', 'src/bridge-daemon/auth-mac.ts'];
 	for (const directory of ['src/extension', 'src/lib']) {
 		for (const name of fs.readdirSync(path.join(root, directory), { recursive: true })) {
 			const relative = `${directory}/${String(name).replace(/\\/g, '/')}`;
@@ -17,6 +19,10 @@ function extensionSourceBuildTag(): string {
 	for (const relative of files.sort()) hash.update(relative+'\0').update(fs.readFileSync(path.join(root, relative))).update('\0');
 	return 'sha256:'+hash.digest('hex');
 }
+
+// Q6: the MCP server advertises its version to clients; inject the real one
+// at build time so /mcp listings and logs stop reporting a hardcoded 1.0.0.
+const versionDefine = { __EASYEDA_MCP_VERSION__: JSON.stringify(pkg.version) };
 
 // Extension build: IIFE for EDA Pro browser environment
 const extensionConfig: esbuild.BuildOptions = {
@@ -44,6 +50,7 @@ const mcpServerConfig: esbuild.BuildOptions = {
 	format: 'cjs',
 	treeShaking: true,
 	external: [],
+	define: versionDefine,
 };
 
 // Bridge daemon: CJS for Node.js. Shipped as a sibling of dist/mcp-server so
@@ -58,6 +65,7 @@ const bridgeDaemonConfig: esbuild.BuildOptions = {
 	format: 'cjs',
 	treeShaking: true,
 	external: [],
+	define: versionDefine,
 };
 
 (async () => {

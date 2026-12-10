@@ -8,7 +8,7 @@ import { editorHandlers } from '../src/extension/handlers/editor';
 
 function context(sendToExtension: ToolContext['sendToExtension']): ToolContext {
 	return { sendToExtension, getConnectedInstances: () => [], getConnectedCount: () => 0,
-		isConnected: () => false, getPort: () => 16168, refreshAllInstanceInfo: async () => {}, requestRestart: () => {} };
+		isConnected: () => false, getPort: () => 16168, getDaemonVersion: () => '0.0.0-test', refreshAllInstanceInfo: async () => {}, requestRestart: () => {} };
 }
 
 test('close descriptor survives normal schema roundtrip with required discard acknowledgement', () => {

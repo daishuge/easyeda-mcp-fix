@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { writeFile, mkdir } from 'node:fs/promises';
 import { dirname, isAbsolute } from 'node:path';
 import { withDocumentParam } from './query-params';
+import * as ANN from './annotations';
 
 const EXPORT_HANDLER_MAP: Record<string, string> = {
 	dsn: 'pcb.manufacture.getDsnFile',
@@ -47,8 +48,9 @@ getXxxFile call. Common ones (unit values are the literal strings "mm" / "inch" 
   bom:           { template, filterOptions, statistics, property, columns }
   dxf:           { layers: [{layerId, mirror}], objects: [...] }
 Omit options to get sensible defaults. For gerber and odbplus, omitting \`layers\` exports
-all enabled copper (Top, Bottom, and any Inner1..InnerN that are enabled) plus the standard
-silk/mask/paste/outline aux layers — unlike EasyEDA's raw default which silently drops inner
+every layer in use that is a copper (signal or plane), silkscreen, solder-mask or paste-mask
+layer, plus the board outline. Layers that are in use but hidden in the editor are still
+included; unused layers and assembly/document layers are not — unlike EasyEDA's raw default which silently drops inner
 copper even on 4L+ boards.
 
 CAUTION: options keys cannot override the top-level document/instance_id routing fields —
@@ -58,7 +60,14 @@ export function manufactureTools(ctx: ToolContext): ToolDef[] {
 	return [
 		{
 			name: 'pcb_export',
+			annotations: ANN.READ_ONLY,
 			description: `Export the PCB design in various formats. Returns { fileName, data (Base64), size }.
+
+BEFORE generating any fabrication output (gerber, odbplus, drill, pick_and_place): run pcb_run_drc
+(and sch_run_drc) and resolve all violations. Clearance DRC alone is not sufficient — this fork
+exists partly because API-drawn tracks passed clearance DRC while being electrically dead to their
+SMD pads; only a No-Connection/connectivity check surfaced it. Include connectivity checks in the
+DRC run before shipping.
 
 Formats: dsn (for FreeRouting), gerber (manufacturing), bom (bill of materials), pick_and_place (assembly),
 3d (STEP/OBJ), pdf, netlist, dxf, altium, pads, odbplus (ODB++ archive with stackup+nets),
@@ -90,9 +99,14 @@ ${OPTIONS_HINT}`,
 
 		{
 			name: 'pcb_export_to_file',
+			annotations: ANN.WRITE_LOCAL_FILE,
 			description: `Export the PCB design in various formats directly to a local file path — preferred
 over pcb_export when the output is large (gerber/odbplus zips, 3d STEP, pdf), since it avoids
 shipping the bytes back through the MCP response as Base64.
+
+BEFORE generating any fabrication output: run pcb_run_drc (and sch_run_drc) and resolve all
+violations. Clearance DRC alone is not sufficient — include connectivity/No-Connection checks;
+see pcb_export for why.
 
 Returns { saved: path, size, originalName, format }.
 
@@ -150,6 +164,7 @@ ${OPTIONS_HINT}`,
 
 		{
 			name: 'pcb_import',
+			annotations: ANN.DESTRUCTIVE,
 			description: `Import routing or layout result files into the PCB (Base64-encoded).
 Formats: autoroute_json (JSON autoroute), autolayout_json (JSON autolayout), autoroute_ses (FreeRouting SES).`,
 			inputShape: withDocumentParam({

@@ -3,7 +3,7 @@
 	"uuid": "c875c7010e3047cab0e33fcf3fa6451f",
 	"displayName": "Cameron EasyEDA MCP",
 	"description": "MCP Bridge - Connect Claude Code to EasyEDA Pro",
-	"version": "1.5.19",
+	"version": "1.7.0",
 	"publisher": "sheares",
 	"engines": {
 		"eda": ">=2.2.47"

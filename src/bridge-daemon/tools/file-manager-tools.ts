@@ -6,6 +6,7 @@ import { withInstanceParam, withDocumentParam } from './query-params';
 import { backupDocument, backupProject, formatBackupSummary, type BackupResult } from '../backup';
 import { validateByDocType, type DocumentContext } from './schema-tools';
 import type { ValidationReport } from '../../lib/schema';
+import * as ANN from './annotations';
 
 /**
  * Fast-batch-edit workflow (when surfaced to agents):
@@ -23,8 +24,8 @@ import type { ValidationReport } from '../../lib/schema';
  *
  * Validation: document_set_source and document_load_from_file accept an optional
  * `validate` parameter ('off' | 'warn' | 'strict', default 'strict'). Validation
- * runs only for schematic documents (documentType=1) — other types skip with a
- * status. In 'strict' (default), any validation issue aborts the upload. In
+ * runs for schematic and PCB documents (documentType 1 and 3); other types skip
+ * with a status. EasyEDA Pro 3 {header}||{body} sources get a structural check. In 'strict' (default), any validation issue aborts the upload. In
  * 'warn', only schema-invalid known-tag lines and JSON parse errors abort
  * (these are almost always writer bugs); unknown-tag shapes pass through with a
  * log to the discovery file. Validation happens before backup; if validation
@@ -40,8 +41,10 @@ import type { ValidationReport } from '../../lib/schema';
 const WORKFLOW_HINT = `\n\nFAST-BATCH WORKFLOW: for making many changes at once, it is much faster to export \
 the document or project (document_save_to_file / project_export_file), edit the raw \
 source on disk, then re-upload (document_load_from_file / project_import_file) than \
-to issue many small per-primitive MCP calls. The document source is newline-delimited \
-JSON arrays; .epro files are ZIP archives of the same. Every destructive upload is \
+to issue many small per-primitive MCP calls. Formats differ: on EasyEDA Pro 3, \
+document_save_to_file returns {header}||{body} lines, while the .epro from \
+project_export_file holds newline-delimited JSON arrays, which is what the src/lib \
+editing library reads. Every destructive upload is \
 auto-backed-up to a local git repo first — the response includes a backup SHA you can \
 use to find the prior state if the edit goes wrong. Upload tools accept validate='off'\
 |'warn'|'strict' (default 'strict') which runs the Zod schema on the new source — see\
@@ -99,6 +102,7 @@ export function fileManagerTools(ctx: ToolContext): ToolDef[] {
 	return [
 		{
 			name: 'pcb_create_document',
+			annotations: ANN.WRITE_CREATE,
 			description: `Create an empty PCB document in the currently open EasyEDA project.
 Omit boardName to create a detached staging PCB. This is useful for verifying
 schematic-to-PCB import without mutating an existing board. Returns the PCB UUID.`,
@@ -113,6 +117,7 @@ schematic-to-PCB import without mutating an existing board. Returns the PCB UUID
 		},
 		{
 			name: 'pcb_delete_document',
+			annotations: ANN.DESTRUCTIVE,
 			description: 'Delete a PCB document by UUID. Intended for cleaning up detached staging PCBs created by pcb_create_document.',
 			inputShape: withInstanceParam({
 				pcbUuid: z.string().min(1).describe('PCB document UUID to delete'),
@@ -124,6 +129,7 @@ schematic-to-PCB import without mutating an existing board. Returns the PCB UUID
 		},
 		{
 			name: 'schematic_delete_document',
+			annotations: ANN.DESTRUCTIVE,
 			description: `Permanently delete one detached EasyEDA schematic document by UUID.
 Both UUID fields must match exactly. Use this only after project_get_structure confirms
 the schematic is detached and is an unwanted duplicate.`,
@@ -145,6 +151,7 @@ the schematic is detached and is an unwanted duplicate.`,
 		},
 		{
 			name: 'project_delete_board',
+			annotations: ANN.DESTRUCTIVE,
 			description: `Permanently delete one EasyEDA board association by exact board name.
 EasyEDA Pro may leave the board's schematic and PCB as detached documents; always re-read
 project_get_structure and explicitly remove only confirmed duplicates. Both name fields must match exactly.`,
@@ -166,6 +173,7 @@ project_get_structure and explicitly remove only confirmed duplicates. Both name
 		},
 		{
 			name: 'project_delete_detached_schematic',
+			annotations: ANN.DESTRUCTIVE,
 			description: `Delete one confirmed detached schematic and its explicitly listed pages.
 Use project_get_structure first. The schematic UUID and ordered page UUID list must each
 be repeated exactly; this tool is intended only for cleanup of a known duplicate.`,
@@ -194,6 +202,7 @@ be repeated exactly; this tool is intended only for cleanup of a known duplicate
 		},
 		{
 			name: 'project_delete_detached_pcb',
+			annotations: ANN.DESTRUCTIVE,
 			description: `Delete one confirmed detached PCB document by UUID.
 Use project_get_structure first. Both UUID fields must match exactly; this tool is
 intended only for cleanup of a known duplicate.`,
@@ -215,6 +224,7 @@ intended only for cleanup of a known duplicate.`,
 		},
 		{
 			name: 'project_create',
+			annotations: ANN.WRITE_CREATE,
 			description: `Create an empty EasyEDA Pro project and return its UUID.
 Use this when a safe staging target is required before importing a project archive.
 The project name must contain only letters, digits, and hyphens and must be unique.`,
@@ -234,12 +244,13 @@ The project name must contain only letters, digits, and hyphens and must be uniq
 		},
 		{
 			name: 'document_get_source',
+			annotations: ANN.READ_ONLY,
 			description: `Get the raw source code of the currently active document (schematic page, PCB, or panel).
-Returns the document as a string in EasyEDA's internal format (newline-delimited JSON arrays).
+Returns the document as a string in EasyEDA's internal format (on EasyEDA Pro 3, one {header}||{body} line per record).
 Use editor_open_document to switch to the desired document first, then call this tool.
 The source can be modified and written back with document_set_source.
 
-For schematic documents, the source is also run through the schema validator
+For schematic and PCB documents, the source is also run through the schema validator
 as a side effect — any unknown tags get logged to ~/.easyeda-schema-discovery.jsonl
 so we can grow the schema. The response itself is unchanged. Use document_validate
 for a structured validation report.${WORKFLOW_HINT}`,
@@ -262,6 +273,7 @@ for a structured validation report.${WORKFLOW_HINT}`,
 		},
 		{
 			name: 'document_set_source',
+			annotations: ANN.DESTRUCTIVE,
 			description: `Replace the source code of the currently active document.
 Accepts the full document source as a string (same format returned by document_get_source).
 Returns { success, backup: { sha, path }, validation: {...} } on success, or throws if
@@ -269,8 +281,8 @@ validation aborts the upload or the pre-edit backup could not be written.
 WARNING: This replaces the entire document. Always get the current source first, modify it,
 then set it back. A backup of the prior state is taken automatically before the replacement
 (after validation passes) and committed to a local git-tracked repo — the returned
-backup.sha references the pre-edit state. Validation runs only for schematic documents
-(documentType=1); other types skip with a status.${WORKFLOW_HINT}`,
+backup.sha references the pre-edit state. Validation runs for schematic and PCB documents
+(documentType 1 and 3); other types skip with a status.${WORKFLOW_HINT}`,
 			inputShape: withDocumentParam({
 				source: z.string().describe('The complete document source code to set'),
 				validate: ValidateMode.optional().describe(
@@ -280,8 +292,11 @@ backup.sha references the pre-edit state. Validation runs only for schematic doc
 			handler: async ({ source, instance_id, document, validate }) => {
 				const mode = validate ?? UPLOAD_VALIDATE_DEFAULT;
 
-				// Need doc-type before we can decide whether to validate. Cheap round-trip.
-				const { context } = await fetchCurrentSourceAndContext(ctx, { instance_id, document });
+				// One fetch serves both the doc-type gate and the backup below
+				// (D3): without threading it through, the full document crossed
+				// the WS three times per upload (context, backup, write).
+				const current = await fetchCurrentSourceAndContext(ctx, { instance_id, document });
+				const { context } = current;
 
 				const validation = mode === 'off'
 					? { docType: 'other' as const, skipped: { reason: 'validate=off' }, lineCount: 0, knownCount: 0, unknownTagCount: 0, invalidCount: 0, blankCount: 0, samples: { unknownTags: [], invalid: [] } }
@@ -295,19 +310,20 @@ backup.sha references the pre-edit state. Validation runs only for schematic doc
 					throw new Error(`${abort}\n\nFull validation report:\n${JSON.stringify(validation, null, 2)}`);
 				}
 
-				const backup = await backupDocument(ctx, { instance_id, document, toolName: 'document_set_source' });
+				const backup = await backupDocument(ctx, { instance_id, document, toolName: 'document_set_source', prefetched: current });
 				const result = await ctx.sendToExtension('fileManager.setDocumentSource', { source, instance_id, document }) as Record<string, unknown>;
 				return { content: [{ type: 'text', text: JSON.stringify({ ...result, backup, validation, note: formatBackupSummary(backup) }, null, 2) }] };
 			},
 		},
 		{
 			name: 'document_save_to_file',
+			annotations: ANN.WRITE_LOCAL_FILE,
 			description: `Save the source code of the currently active document to a local file.
 Fetches the document source from EasyEDA and writes it directly to disk.
-The file will contain the document in EasyEDA's internal format (newline-delimited JSON arrays).
+The file will contain the document in EasyEDA's internal format (on EasyEDA Pro 3, one {header}||{body} line per record; the src/lib editing library cannot read this, so use project_export_file for library edits).
 Use document_load_from_file to push a modified file back.
 
-For schematic documents, the source is also run through the schema validator in
+For schematic and PCB documents, the source is also run through the schema validator in
 warn mode — the returned JSON includes a validation report, and any unknown tags
 are logged to ~/.easyeda-schema-discovery.jsonl. Since this is a download
 (EasyEDA's output), a schema mismatch means our schema is missing coverage, not
@@ -332,13 +348,14 @@ that the data is bad.${WORKFLOW_HINT}`,
 		},
 		{
 			name: 'document_load_from_file',
+			annotations: ANN.DESTRUCTIVE,
 			description: `Load document source from a local file and push it into the currently active document.
 Reads the file from disk and calls setDocumentSource to replace the document contents.
 The file must contain valid EasyEDA document source (same format as document_get_source / document_save_to_file).
 WARNING: This replaces the entire document. A backup of the prior state is taken automatically
 (after validation passes) and committed to a local git-tracked repo — the returned backup.sha
-references the pre-edit state. Validation runs only for schematic documents (documentType=1);
-other types skip with a status.${WORKFLOW_HINT}`,
+references the pre-edit state. Validation runs for schematic and PCB documents (documentType 1
+and 3); other types skip with a status.${WORKFLOW_HINT}`,
 			inputShape: withDocumentParam({
 				filePath: z.string().describe('Absolute path to read the document source from'),
 				validate: ValidateMode.optional().describe(
@@ -349,7 +366,9 @@ other types skip with a status.${WORKFLOW_HINT}`,
 				const mode = validate ?? UPLOAD_VALIDATE_DEFAULT;
 				const source = await readFile(filePath, 'utf8');
 
-				const { context } = await fetchCurrentSourceAndContext(ctx, { instance_id, document });
+				// One fetch serves both the doc-type gate and the backup (D3).
+				const current = await fetchCurrentSourceAndContext(ctx, { instance_id, document });
+				const { context } = current;
 
 				const validation = mode === 'off'
 					? { docType: 'other' as const, skipped: { reason: 'validate=off' }, lineCount: 0, knownCount: 0, unknownTagCount: 0, invalidCount: 0, blankCount: 0, samples: { unknownTags: [], invalid: [] } }
@@ -363,13 +382,14 @@ other types skip with a status.${WORKFLOW_HINT}`,
 					throw new Error(`${abort}\n\nFull validation report:\n${JSON.stringify(validation, null, 2)}`);
 				}
 
-				const backup = await backupDocument(ctx, { instance_id, document, toolName: 'document_load_from_file' });
+				const backup = await backupDocument(ctx, { instance_id, document, toolName: 'document_load_from_file', prefetched: current });
 				const result = await ctx.sendToExtension('fileManager.setDocumentSource', { source, instance_id, document }) as Record<string, unknown>;
 				return { content: [{ type: 'text', text: JSON.stringify({ ...result, loaded: filePath, size: source.length, backup, validation, note: formatBackupSummary(backup) }, null, 2) }] };
 			},
 		},
 		{
 			name: 'project_export_file',
+			annotations: ANN.WRITE_LOCAL_FILE,
 			description: `Export the entire current project as a .epro file (ZIP archive) saved directly to a local path.
 The .epro file contains: project.json (manifest with board/schematic/PCB associations),
 SHEET/ (schematics), PCB/ (layouts), SYMBOL/ (component symbols), FOOTPRINT/ (footprints),
@@ -389,12 +409,15 @@ All internal files are human-readable newline-delimited JSON arrays.${WORKFLOW_H
 		},
 		{
 			name: 'project_import_file',
+			annotations: ANN.DESTRUCTIVE,
 			description: `Import a project file (.epro or .epro2) from a local path into EasyEDA Pro.
 Can import into an existing project or create a new project.
 WARNING: an existing-project import merges documents; it does not overwrite existing
 boards, schematics, PCBs, or panels. Importing a project into itself can create renamed
 duplicates such as Board1_1. Use an empty staging project for a clean import, or explicit
 per-document/library updates for a narrow existing-project change.
+A new project is saved to the same team/workspace as the project open in the target
+window (on the desktop client, the local projects folder); open any project there first.
 Supports EasyEDA Pro, Altium, KiCad, EAGLE, PADS, and LTspice formats.
 When importing into an existing project (existingProjectUuid set), a backup of the prior
 project state is taken automatically and committed to a local git-tracked repo — the
@@ -411,6 +434,12 @@ and pass existingProjectUuid when the intended operation was a new-project impor
 				]).optional().describe('Source format (default: EasyEDA Pro)'),
 				existingProjectUuid: z.string().optional().describe(
 					'UUID of a target project to merge into. Does not replace existing documents; use an empty staging project for a clean import. If omitted, creates a new project.',
+				),
+				newProjectName: z.string().optional().describe(
+					'Display name for a new project. If omitted, EasyEDA takes it from the file.',
+				),
+				newProjectOwnerTeamUuid: z.string().optional().describe(
+					'Team uuid to own a new project. If omitted, the open project\'s team is used.',
 				),
 			}),
 			handler: async ({ filePath, instance_id, existingProjectUuid, ...rest }) => {

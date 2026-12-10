@@ -14,7 +14,7 @@ test('overwrite_current validates and forwards only the ruleConfiguration object
 		getConnectedInstances: () => [],
 		getConnectedCount: () => 0,
 		isConnected: () => false,
-		getPort: () => 0,
+		getPort: () => 0, getDaemonVersion: () => '0.0.0-test',
 		refreshAllInstanceInfo: async () => {},
 		requestRestart: () => {},
 	};

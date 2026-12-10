@@ -61,6 +61,7 @@ fallback. An old extension without the handler must fail.
 
 The buildTag hashes sorted relative paths and exact bytes of extension.json,
 the build configuration, and TypeScript source under src/extension and src/lib,
+plus src/bridge-daemon/auth-mac.ts (bundled into the extension since 1.7.0),
 with NUL separators. It distinguishes same-version source rebuilds. The final
 package receipt separately records entry/package SHA256. Compare all of these,
 require create/close/delete/runtime methods, cold restart, then repeat. Runtime info

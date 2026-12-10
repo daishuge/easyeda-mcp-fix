@@ -11,8 +11,12 @@ import type { CallToolResult } from './protocol';
 export interface InstanceInfo {
 	instanceId: string;
 	connectedAt: number;
+	/** Embedded UUID of the running .eext (fork identity check, #18). */
 	extensionUuid?: string;
+	/** Version of the .eext that is actually running (from its extension.json); absent on pre-1.6.1 extensions. */
 	extensionVersion?: string;
+	/** EasyEDA Pro editor version the extension runs in ('unknown' on builds without the API). */
+	editorVersion?: string;
 	projectName?: string;
 	currentDocument?: string;
 	documentType?: string;
@@ -29,10 +33,26 @@ export interface InstanceInfo {
 // for the intersection shapes produced by `withQueryParams` (the inferred
 // type collapses fields to `unknown` and breaks destructuring of enums etc.).
 // -----------------------------------------------------------------------------
+/**
+ * MCP tool annotations (Q3): machine-readable risk classification, mirroring
+ * the MCP SDK's ToolAnnotations. Clients use these to decide what may run
+ * without a human checkpoint — without them, ~60 pure reads are
+ * indistinguishable at the protocol level from pcb_delete_primitives.
+ * All hints are advisory; descriptions still carry the prose warnings.
+ */
+export interface ToolAnnotations {
+	title?: string;
+	readOnlyHint?: boolean;
+	destructiveHint?: boolean;
+	idempotentHint?: boolean;
+	openWorldHint?: boolean;
+}
+
 export interface ToolDef<Shape extends z.ZodRawShape = z.ZodRawShape> {
 	name: string;
 	description: string;
 	inputShape: Shape;
+	annotations?: ToolAnnotations;
 	handler: (params: Record<string, any>) => Promise<CallToolResult>;
 }
 
@@ -61,6 +81,9 @@ export interface ToolContext {
 
 	/** Active extension WS port (advertised by server_info). */
 	getPort(): number;
+
+	/** This daemon's build version (injected from package.json at build time; '0.0.0-dev' under ts-node). */
+	getDaemonVersion(): string;
 
 	/** Force a fresh poll of every extension's instance.getInfo. */
 	refreshAllInstanceInfo(): Promise<void>;

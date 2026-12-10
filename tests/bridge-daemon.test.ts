@@ -11,11 +11,14 @@
 import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { createHmac } from 'node:crypto';
 import { createConnection, type Socket as NetSocket } from 'node:net';
 import { mkdtemp, rm, access, unlink, writeFile, readFile } from 'node:fs/promises';
 import { platform, tmpdir } from 'node:os';
 import { basename, join, resolve as resolvePath } from 'node:path';
 import { WebSocket } from 'ws';
+import { daemonMacMessage, extMacMessage } from '../src/bridge-daemon/auth-mac';
+import { usesNamedPipe } from '../src/bridge-daemon/protocol';
 
 const DAEMON_SRC = resolvePath(__dirname, '..', 'src', 'bridge-daemon', 'index.ts');
 
@@ -29,9 +32,11 @@ interface Harness {
 
 // Random port per test so a stale daemon leaked from a prior crashed run
 // (which would hold a deterministic sequential port) can't predictably block
-// subsequent test runs. Range chosen to avoid common dev-server ports.
+// subsequent test runs. Range chosen to avoid common dev-server ports, and to
+// stay below 49152: Windows reserves blocks of its dynamic range for Hyper-V
+// and NAT, and binding one fails with EACCES (seen on GitHub's Windows runner).
 function nextPort(): number {
-	return 30000 + Math.floor(Math.random() * 20000);
+	return 20000 + Math.floor(Math.random() * 10000);
 }
 
 async function startDaemon(opts: { idleExitSec?: number; env?: Record<string, string> } = {}): Promise<Harness> {
@@ -403,6 +408,8 @@ test('singleton: second daemon on same UDS exits 0', async () => {
 		const env = {
 			...process.env,
 			EDA_BRIDGE_STATE_DIR: h.stateDir,
+			// Same pipe as the first daemon: never fall back to the production pipe.
+			EDA_BRIDGE_SOCKET_PATH: h.sockPath,
 			EDA_WS_PORT: String(h.wsPort + 1000),
 			EDA_BRIDGE_IDLE_EXIT_SEC: '60',
 			EDA_WS_ALLOW_ALL_ORIGINS: '1',
@@ -411,10 +418,11 @@ test('singleton: second daemon on same UDS exits 0', async () => {
 			env, stdio: ['ignore', 'pipe', 'pipe'],
 		});
 
-		const exitCode = await new Promise<number | null>((resolve) => {
-			second.once('exit', (code) => resolve(code));
-			setTimeout(() => { second.kill(); resolve(-1); }, 5000);
-		});
+		// Same 15 s cold-start budget as startDaemon: ts-node alone can take
+		// over 5 s on a busy CI runner (seen on macOS), before the singleton
+		// check even runs.
+		const exitCode = await waitForExit(second, 15000);
+		if (exitCode === null) second.kill();
 		assert.equal(exitCode, 0, 'second daemon should exit cleanly when one is already running');
 	} finally {
 		await h.cleanup();
@@ -533,7 +541,10 @@ async function waitForExit(daemon: ChildProcess, timeoutMs: number): Promise<num
 	});
 }
 
-test('UDS monitor: daemon self-terminates when its socket file is unlinked', { skip: platform() === 'win32' }, async () => {
+// Windows uses a named pipe: there is no socket file to unlink, and no monitor.
+const NO_SOCKET_FILE = usesNamedPipe() && 'named pipe on Windows: no socket file to remove';
+
+test('UDS monitor: daemon self-terminates when its socket file is unlinked', { skip: NO_SOCKET_FILE }, async () => {
 	const h = await startDaemon();
 	try {
 		await unlink(h.sockPath);
@@ -544,7 +555,7 @@ test('UDS monitor: daemon self-terminates when its socket file is unlinked', { s
 	}
 });
 
-test('UDS monitor: daemon self-terminates when its socket file is replaced with a different inode', { skip: platform() === 'win32' }, async () => {
+test('UDS monitor: daemon self-terminates when its socket file is replaced with a different inode', { skip: NO_SOCKET_FILE }, async () => {
 	const h = await startDaemon();
 	try {
 		// Swap the live socket for a regular file at the same path so the inode
@@ -628,6 +639,113 @@ test('WS auth: wrong token in an auth message closes an already-registered socke
 		ws.send(JSON.stringify({ type: 'auth', data: { token: 'wrong' } }));
 		const code = await wsCloseCode(ws);
 		assert.equal(code, 4003);
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test('WS auth: hmac-v1 mutual handshake verifies both directions (EDA_WS_AUTH=require)', async () => {
+	const h = await startDaemon({ env: { EDA_WS_AUTH: 'require' } });
+	try {
+		const client = new MockMcpClient(h.sockPath);
+		await client.ready();
+
+		const ws = new WebSocket(`ws://127.0.0.1:${h.wsPort}?instanceId=ccdd0055`, {
+			origin: 'https://easyeda.com',
+		});
+		ws.on('message', (data) => {
+			try {
+				const msg = JSON.parse(data.toString());
+				if (msg.method === 'instance.getInfo') {
+					ws.send(JSON.stringify({ id: msg.id, result: { instanceId: 'ccdd0055' } }));
+				}
+			} catch { /* ignore */ }
+		});
+
+		const challenge = await nextMessage(ws, (m) => m.type === 'auth.challenge');
+		assert.equal(challenge.scheme, 'hmac-v1', 'challenge should advertise hmac-v1');
+		assert.match(challenge.serverNonce, /^[0-9a-f]{32}$/);
+
+		const token = (await readFile(challenge.tokenPath, 'utf8')).trim();
+		const clientNonce = 'cc'.repeat(16);
+		const mac = createHmac('sha256', token)
+			.update(extMacMessage(challenge.serverNonce, clientNonce))
+			.digest('hex');
+
+		// Since 1.6.1 the daemon's auth.ok must PRECEDE registration (hello +
+		// instance.getInfo): the extension holds every request until it has
+		// checked auth.ok, so the proof has to be on the wire first. Capture
+		// both in arrival order from a single listener.
+		const order: string[] = [];
+		const gotBoth = new Promise<{ ok: any }>((resolve, reject) => {
+			let ok: any;
+			const timer = setTimeout(() => reject(new Error('auth.ok/hello timeout')), 5000);
+			ws.on('message', (data) => {
+				try {
+					const m = JSON.parse(data.toString());
+					if (m.type === 'auth.ok' || m.type === 'hello') order.push(m.type);
+					if (m.type === 'auth.ok') ok = m;
+					if (order.includes('auth.ok') && order.includes('hello')) {
+						clearTimeout(timer);
+						resolve({ ok });
+					}
+				} catch { /* ignore */ }
+			});
+		});
+		ws.send(JSON.stringify({ type: 'auth', data: { scheme: 'hmac-v1', clientNonce, mac } }));
+		const { ok } = await gotBoth;
+		assert.deepEqual(order, ['auth.ok', 'hello'], 'auth.ok must precede registration');
+		const expectedDaemonMac = createHmac('sha256', token)
+			.update(daemonMacMessage(clientNonce, challenge.serverNonce))
+			.digest('hex');
+		assert.equal(ok.mac, expectedDaemonMac, 'daemon MAC must verify against the token file');
+
+		const res = await client.callTool('list_instances', {});
+		const body = JSON.parse(res.result.content[0].text);
+		assert.equal(body.connectedInstanceCount, 1);
+
+		ws.close();
+		await client.close();
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test('WS auth: invalid hmac answer closes the socket with 4003', async () => {
+	const h = await startDaemon();
+	try {
+		const ws = new WebSocket(`ws://127.0.0.1:${h.wsPort}?instanceId=ccdd0066`, {
+			origin: 'https://easyeda.com',
+		});
+		// Default policy registers on Origin trust before any answer.
+		await nextMessage(ws, (m) => m.type === 'hello');
+		ws.send(JSON.stringify({
+			type: 'auth',
+			data: { scheme: 'hmac-v1', clientNonce: 'dd'.repeat(16), mac: 'f'.repeat(64) },
+		}));
+		const code = await wsCloseCode(ws);
+		assert.equal(code, 4003);
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test('WS auth: a daemon-direction MAC reflected as the ext answer is rejected', async () => {
+	const h = await startDaemon();
+	try {
+		const ws = new WebSocket(`ws://127.0.0.1:${h.wsPort}?instanceId=ccdd0077`, {
+			origin: 'https://easyeda.com',
+		});
+		const challenge = await nextMessage(ws, (m) => m.type === 'auth.challenge');
+		const token = (await readFile(challenge.tokenPath, 'utf8')).trim();
+		const clientNonce = 'ee'.repeat(16);
+		// Correct key, WRONG domain: daemon-format message instead of ext-format.
+		const reflected = createHmac('sha256', token)
+			.update(daemonMacMessage(clientNonce, challenge.serverNonce))
+			.digest('hex');
+		ws.send(JSON.stringify({ type: 'auth', data: { scheme: 'hmac-v1', clientNonce, mac: reflected } }));
+		const code = await wsCloseCode(ws);
+		assert.equal(code, 4003, 'domain separation must reject a reflected MAC');
 	} finally {
 		await h.cleanup();
 	}

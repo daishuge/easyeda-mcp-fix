@@ -1,6 +1,7 @@
 import type { ToolDef, ToolContext } from '../types';
 import { z } from 'zod';
 import { withDocumentParam } from './query-params';
+import * as ANN from './annotations';
 
 const LAYER_HANDLERS: Record<string, string> = {
 	get_all: 'pcb.layer.getAll',
@@ -23,6 +24,7 @@ export function pcbLayerTools(ctx: ToolContext): ToolDef[] {
 	return [
 		{
 			name: 'pcb_manage_layers',
+			annotations: ANN.DESTRUCTIVE,
 			description: `Manage PCB layers. Actions:
 - get_all: get all layers with properties
 - select: set active layer (layer: string)
@@ -30,14 +32,14 @@ export function pcbLayerTools(ctx: ToolContext): ToolDef[] {
 - set_invisible: hide layer(s) (layer optional; setOtherLayerVisible optional)
 - lock: lock layer(s) (layer optional)
 - unlock: unlock layer(s) (layer optional)
-- set_copper_count: set copper layers (count: 2,4,6,...,32)
+- set_copper_count: set copper layers (count: 2,4,6,...,32). WARNING: REDUCING the count permanently discards all copper (tracks, pours, vias' inner connections) on the removed inner layers. No undo, and no backup snapshot is taken. Export the board first (pcb_export_to_file or document_save_to_file) if the layers being removed hold routing.
 - get_physical_current_name: get the active physical stack configuration name
 - get_physical_current: get the active physical stack configuration object
 - get_physical_all: get all saved physical stack configurations
 - overwrite_physical_current: overwrite the active PCB physical stack (physicalStackingConfiguration: object)
 - modify: modify layer properties (layer: string, property: {name?, type?, color?, transparency?})
 - add_custom: add a new custom layer
-- remove: remove a custom layer (layer: string)`,
+- remove: remove a custom layer (layer: string). WARNING: deletes the layer AND everything drawn on it. No undo, no backup snapshot. Export first if in doubt.`,
 			inputShape: withDocumentParam({
 				action: z
 					.enum([

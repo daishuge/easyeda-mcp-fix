@@ -17,11 +17,16 @@ import { layerHandlers } from './handlers/layer';
 import { pcbPrimitiveHandlers } from './handlers/pcb-primitive';
 import { editorHandlers } from './handlers/editor';
 import { fileManagerHandlers } from './handlers/file-manager';
-import { describeError, setBridgeLogEmitter } from './diag';
+import { BridgeUserError, bridgeLog, describeError, setBridgeLogEmitter } from './diag';
 import { normalizePcbParams } from './handlers/pcb-params';
 import { switchToDocument } from './document-target';
 import { runtimeInfo } from './runtime-info';
 import { notifyExternalPermissionOnce, PermissionNoticeState } from './external-permission-notice';
+import { validateAuthTokenPath } from './auth-path-validator';
+import { checkActiveDocument } from './active-document-check';
+import { buildExtensionAuthAnswer, daemonMacMessage, hmacSha256Hex } from '../bridge-daemon/auth-mac';
+import { createRequestQueue } from './request-queue';
+import { allowsRequests, createVerificationGate, type VerificationGate } from './daemon-verification';
 
 // Single bridge daemon owns the WebSocket port. No more scanning.
 // 16168 is one above the legacy 15168-15207 scan range — chosen so the
@@ -214,7 +219,11 @@ async function getInstanceInfo(): Promise<Record<string, any>> {
 		return {
 			instanceId,
 			extensionUuid: extensionConfig.uuid,
+			// QA 2026-08-23 Major 1: let the daemon (and server_info) see which
+			// .eext build is actually running, so three-layer version drift is
+			// visible instead of guessed at.
 			extensionVersion: extensionConfig.version,
+			editorVersion: getEditorVersion(),
 			// Prefer friendlyName (user-visible display name) over name (a URL
 			// slug populated by the web backend but absent on desktop-local
 			// projects). Both fields are declared on IDMT_ProjectItem in
@@ -229,8 +238,22 @@ async function getInstanceInfo(): Promise<Record<string, any>> {
 			instanceId,
 			extensionUuid: extensionConfig.uuid,
 			extensionVersion: extensionConfig.version,
+			editorVersion: getEditorVersion(),
 		};
 	}
+}
+
+// EasyEDA editor version (eda.sys_Environment.getEditorCurrentVersion, since
+// EDA 3.2.176). Older builds lack it, so feature-detect and never throw.
+function getEditorVersion(): string {
+	try {
+		const env = (eda as any).sys_Environment;
+		if (typeof env?.getEditorCurrentVersion === 'function') {
+			const v = env.getEditorCurrentVersion();
+			if (typeof v === 'string' && v) return v;
+		}
+	} catch { /* fall through */ }
+	return 'unknown';
 }
 
 // Register the instance.getInfo handler alongside other handlers
@@ -258,7 +281,7 @@ export async function requireDocumentType(method: string): Promise<void> {
 	if (requiresPcb && docType !== 3 && !(allowsFootprint && docType === 4)) {
 		const current =
 			docType === 1 ? ' (a schematic is currently open)' : docType != null ? '' : ' (no document is open)';
-		throw new Error(
+		throw new BridgeUserError(
 			`This tool requires a ${allowsFootprint ? 'PCB or footprint' : 'PCB'} document, but the currently active tab is not a ${allowsFootprint ? 'PCB or footprint' : 'PCB'}${current}. Pass a ${allowsFootprint ? 'PCB or footprint' : 'PCB'} document UUID as the "document" parameter, or use editor_open_document to switch.`,
 		);
 	}
@@ -266,7 +289,7 @@ export async function requireDocumentType(method: string): Promise<void> {
 	if (requiresSch && docType !== 1) {
 		const current =
 			docType === 3 ? ' (a PCB is currently open)' : docType != null ? '' : ' (no document is open)';
-		throw new Error(
+		throw new BridgeUserError(
 			`This tool requires a schematic document, but the currently active tab is not a schematic${current}. Pass a schematic document UUID as the "document" parameter, or use editor_open_document to switch.`,
 		);
 	}
@@ -281,32 +304,26 @@ export async function requireDocumentType(method: string): Promise<void> {
 // after QUEUE_SLOT_TIMEOUT_MS even if the task never settles (some EDA calls
 // hang forever, e.g. getPdfFile in the web app) so one wedged call cannot
 // block the tab permanently; the daemon times the request out on its side
-// well before that (45s default).
+// well before that (45s default). After force-release, the task's own
+// isForceReleased() flag lets the pipeline abandon further eda.* calls and
+// the response send, so a late completion cannot mutate an unrelated
+// document or spoof an answer for a request the daemon has already timed
+// out. See request-queue.ts.
 // ---------------------------------------------------------------------------
 const QUEUE_KEY = '__claude_mcp_request_queue__';
 const QUEUE_SLOT_TIMEOUT_MS = 120_000;
 
-function enqueueRequest(task: () => Promise<void>): void {
-	const g = globalThis as any;
-	const tail: Promise<void> = g[QUEUE_KEY] ?? Promise.resolve();
-	g[QUEUE_KEY] = tail.then(() => {
-		let release!: () => void;
-		const slot = new Promise<void>((resolve) => {
-			release = resolve;
-		});
-		const timer = setTimeout(release, QUEUE_SLOT_TIMEOUT_MS);
-		task().then(
-			() => {
-				clearTimeout(timer);
-				release();
-			},
-			() => {
-				clearTimeout(timer);
-				release();
-			},
-		);
-		return slot;
-	});
+const requestQueue = createRequestQueue({
+	slotTimeoutMs: QUEUE_SLOT_TIMEOUT_MS,
+	getTail: () => (globalThis as any)[QUEUE_KEY] ?? Promise.resolve(),
+	setTail: (t) => {
+		(globalThis as any)[QUEUE_KEY] = t;
+	},
+	onForceRelease: () => bridgeLog(`H11 queue slot force-released after ${QUEUE_SLOT_TIMEOUT_MS}ms; any late completion will be dropped`),
+});
+
+function enqueueRequest(task: (isForceReleased: () => boolean) => Promise<void>): void {
+	requestQueue.enqueue(task);
 }
 
 function handleMessage(extensionUuid: string, event: MessageEvent<any>): void {
@@ -321,7 +338,14 @@ function handleMessage(extensionUuid: string, event: MessageEvent<any>): void {
 		if (request.type === 'pong') return;
 		if (request.type === 'hello') return; // just a "you're connected" signal
 		if (request.type === 'auth.challenge') {
-			answerAuthChallenge(extensionUuid, String(request.tokenPath || ''));
+			// Mark PENDING before the async token read so any request that
+			// follows this challenge on the wire waits for the verdict.
+			verificationGate().challengeReceived();
+			answerAuthChallenge(extensionUuid, String(request.tokenPath || ''), request.scheme, request.serverNonce);
+			return;
+		}
+		if (request.type === 'auth.ok') {
+			handleAuthOk(request.mac);
 			return;
 		}
 		if (request.type === 'shutdown') {
@@ -349,25 +373,125 @@ function handleMessage(extensionUuid: string, event: MessageEvent<any>): void {
 
 		// Bug 5: layer names must become numeric EPCB_LayerId before reaching
 		// eda.* calls, or EasyEDA stores dead string ids (see pcb-params.ts).
-		const normalizedParams = normalizePcbParams(method, handlerParams);
+		// A bad name is the caller's mistake, so report it plainly rather than
+		// as a protocol error with a stack trace.
+		let normalizedParams: Record<string, any>;
+		try {
+			normalizedParams = normalizePcbParams(method, handlerParams);
+		} catch (err) {
+			sendResponse(extensionUuid, id!, undefined, describeError(err));
+			return;
+		}
 
 		// Auto-switch document if specified, then validate doc type, then run
 		// handler — the whole pipeline deferred until the queue reaches this
-		// request (H11).
-		enqueueRequest(async () => {
+		// request (H11). After each await we check isForceReleased: if our
+		// 120s slot has been force-released (assumed-wedged), abandon any
+		// further side effects. The daemon has already timed the request out
+		// on its side (45s default) so the client saw a timeout error; a late
+		// sendResponse here would spoof an answer to an unrelated request and
+		// a late eda.* mutation would land on whichever document is now
+		// active, not the one this task was invoked against.
+		enqueueRequest(async (isForceReleased) => {
+			// D1 gating (QA 2026-08-23 Major 3): do not execute anything for a
+			// peer that has not proven itself when it could have. Waits while
+			// the hmac exchange is still pending (bounded by the gate's
+			// timeout); refuses on 'unverified' and on 'idle' (no challenge at
+			// all, which the real daemon never skips). 'not-applicable' (we
+			// could not read the token) keeps the pre-1.6.1 Origin-trust
+			// behaviour, because there is nothing we could have checked.
+			const verdict = await verificationGate().verdict();
+			if (isForceReleased()) {
+				bridgeLog(`H11: dropping request id ${id} (${method}) after verification wait, slot force-released`);
+				return;
+			}
+			if (verdict === 'reset') {
+				// The socket this request arrived on went away while we waited;
+				// the daemon has already rejected it on close. Answering now
+				// would only buffer a stale-id error for the next socket.
+				bridgeLog(`D1: dropping request id ${id} (${method}): connection reset during the auth exchange`);
+				return;
+			}
+			if (!allowsRequests(verdict)) {
+				const why = verificationGate().reason() ?? (verdict === 'idle' ? 'no auth.challenge was received on this connection' : verdict);
+				bridgeLog(`D1: refusing ${method} (id ${id}): daemon not verified (${why})`);
+				sendResponse(
+					extensionUuid,
+					id!,
+					undefined,
+					`Bridge daemon not verified (${why}); refusing to execute "${method}". The extension could read the bridge token but the daemon did not prove knowledge of it. If you just updated the extension or the MCP server, run bridge_restart so the new daemon loads; otherwise check what is listening on the bridge port (16168).`,
+				);
+				return;
+			}
 			try {
 				if (document) {
 					await switchToDocument(document);
 				}
 			} catch (err: any) {
+				if (isForceReleased()) {
+					bridgeLog(`H11: dropping late switchDoc failure for id ${id} (${method}), slot force-released`);
+					return;
+				}
 				sendResponse(extensionUuid, id!, undefined, `Failed to switch to document "${document}": ${describeError(err)}`);
 				return;
 			}
+			if (isForceReleased()) {
+				bridgeLog(`H11: dropping late switchDoc success for id ${id} (${method}), slot force-released`);
+				return;
+			}
+			// Q1: openDocument can fail without throwing, leaving the previous
+			// document active. requireDocumentType below only checks the TYPE, so
+			// two PCBs in one project are interchangeable to it. Verify the switch
+			// actually landed before running the handler; a mismatch aborts rather
+			// than acting on (and backing up) the wrong document.
+			if (document) {
+				let activeInfo: unknown = null;
+				try {
+					activeInfo = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+				} catch {
+					activeInfo = null; // treated as "info unavailable" (permissive)
+				}
+				if (isForceReleased()) {
+					bridgeLog(`H11: aborting after switch verification fetch for id ${id} (${method}), slot force-released`);
+					return;
+				}
+				const check = checkActiveDocument(document, (activeInfo ?? undefined) as any);
+				if (!check.ok) {
+					// Log the raw identity object too: symbol/footprint editor tabs
+					// (doctype 2/4) have not been verified live, and if they report
+					// identity in another shape this line is the diagnosis.
+					let rawInfo = '';
+					try { rawInfo = JSON.stringify(activeInfo).slice(0, 500); } catch { rawInfo = '<unserialisable>'; }
+					bridgeLog(`Q1: document switch verification failed for id ${id} (${method}): ${check.reason}; getCurrentDocumentInfo()=${rawInfo}`);
+					sendResponse(
+						extensionUuid,
+						id!,
+						undefined,
+						`Document switch verification failed: ${check.reason}. The editor did not land on the requested document, so the operation was aborted to avoid acting on the wrong document. Check the document UUID (see editor_get_open_tabs) and retry.`,
+					);
+					return;
+				}
+				if (check.note) {
+					bridgeLog(`Q1: ${check.note} (id ${id}, ${method})`);
+				}
+			}
 			try {
 				await requireDocumentType(method);
+				if (isForceReleased()) {
+					bridgeLog(`H11: aborting before handler for id ${id} (${method}), slot force-released`);
+					return;
+				}
 				const result = await handler(normalizedParams);
+				if (isForceReleased()) {
+					bridgeLog(`H11: dropping late handler result for id ${id} (${method}), slot force-released`);
+					return;
+				}
 				sendResponse(extensionUuid, id!, applyQueryParams(result, qp));
 			} catch (err: any) {
+				if (isForceReleased()) {
+					bridgeLog(`H11: dropping late handler error for id ${id} (${method}): ${describeError(err)}`);
+					return;
+				}
 				sendResponse(extensionUuid, id!, undefined, describeError(err));
 			}
 		});
@@ -450,15 +574,104 @@ function sendNotification(extensionUuid: string, type: string, data: any): void 
 	}
 }
 
+// D1 mutual auth state: nonces and token from the last hmac-v1 challenge we
+// answered, so auth.ok can be verified; plus the verification gate that the
+// request pipeline awaits (daemon-verification.ts) and a one-time toast
+// guard. All on globalThis to survive IIFE re-evaluations; reset on every
+// (re)connect.
+const AUTH_STATE_KEY = '__claude_mcp_auth_state__';
+const VERIFICATION_GATE_KEY = '__claude_mcp_verification_gate__';
+const UNVERIFIED_TOAST_KEY = '__claude_mcp_unverified_toast_shown__';
+// How long the whole exchange (token read, our answer, the daemon's auth.ok)
+// may take from the moment the challenge arrives. Field record: every
+// genuine handshake completes in under 10 ms, so 15 s is a very generous
+// allowance for a busy EasyEDA main process or daemon; a silent rogue is
+// still flagged well within a human's attention span. An overrun is not
+// fatal anyway: a valid auth.ok that lands later upgrades the verdict.
+const DAEMON_AUTH_OK_TIMEOUT_MS = 15_000;
+
+function verificationGate(): VerificationGate {
+	const g = globalThis as any;
+	if (!g[VERIFICATION_GATE_KEY]) {
+		g[VERIFICATION_GATE_KEY] = createVerificationGate({
+			timeoutMs: DAEMON_AUTH_OK_TIMEOUT_MS,
+			onUnverified: warnUnverifiedDaemonOnce,
+			onVerifiedLate: announceVerifiedLate,
+		});
+	}
+	return g[VERIFICATION_GATE_KEY] as VerificationGate;
+}
+
+function announceVerifiedLate(earlierReason: string | null): void {
+	bridgeLog(`daemon verified via hmac-v1 mutual auth (late; earlier verdict was: ${earlierReason ?? 'none'}); requests resume`);
+	try {
+		eda.sys_Message.showToastMessage(
+			'Claude bridge daemon verified (the earlier warning was a slow handshake, not a rogue). Requests resume.',
+			ESYS_ToastMessageType.SUCCESS,
+			6,
+		);
+	} catch { /* toast is best-effort */ }
+}
+
+function resetDaemonAuthState(): void {
+	const g = globalThis as any;
+	g[AUTH_STATE_KEY] = null;
+	g[UNVERIFIED_TOAST_KEY] = false;
+	verificationGate().reset();
+}
+
+export function isDaemonVerified(): boolean {
+	return verificationGate().state() === 'verified';
+}
+
+function warnUnverifiedDaemonOnce(reason: string): void {
+	const g = globalThis as any;
+	bridgeLog(`daemon NOT verified: ${reason}; requests on this connection will be refused`);
+	if (g[UNVERIFIED_TOAST_KEY]) return;
+	g[UNVERIFIED_TOAST_KEY] = true;
+	try {
+		eda.sys_Message.showToastMessage(
+			`Claude bridge daemon NOT verified (${reason}). Requests are being refused. If you just updated, restart the bridge; otherwise check what is listening on port ${BRIDGE_PORT}.`,
+			ESYS_ToastMessageType.WARNING,
+			10,
+		);
+	} catch { /* toast is best-effort */ }
+}
+
 /**
- * C4 auth: prove to the daemon that this extension runs as the same user by
- * reading back the per-run token file the daemon wrote (0600, inside its 0700
- * state dir). readFileFromFileSystem only exists in the desktop client and
- * requires the extension's external interaction permission; when it throws we
- * report token: null and the daemon decides (default: continue on Origin
+ * C4/D1 auth: prove to the daemon that this extension runs as the same user
+ * by demonstrating knowledge of the per-run token file the daemon wrote
+ * (0600, inside its 0700 state dir) — and require the daemon to prove the
+ * same back (auth.ok). The raw token NEVER crosses the wire: hmac-v1
+ * challenges get an HMAC over the challenge nonces, and a challenge without
+ * the hmac-v1 scheme (legacy daemon, or a rogue listener fishing with the
+ * well-known token path) gets a null answer plus an "unverified daemon"
+ * warning. readFileFromFileSystem only exists in the desktop client and
+ * requires the extension's external interaction permission; when it throws
+ * we report token: null and the daemon decides (default: continue on Origin
  * trust; EDA_WS_AUTH=require on the daemon: reject).
+ *
+ * Security: validateAuthTokenPath refuses any path that isn't shaped like
+ * `.../.easyeda-mcp/ws-token` BEFORE we touch the filesystem. Without this,
+ * a rogue local process that binds port 16168 during a reconnect gap could
+ * send tokenPath: "/etc/passwd" (or any user-readable file) and, pre-D1,
+ * receive the contents in the auth response.
  */
-async function answerAuthChallenge(extensionUuid: string, tokenPath: string): Promise<void> {
+async function answerAuthChallenge(
+	extensionUuid: string,
+	tokenPath: string,
+	scheme?: unknown,
+	serverNonce?: unknown,
+): Promise<void> {
+	const check = validateAuthTokenPath(tokenPath);
+	if (!check.ok) {
+		bridgeLog(`auth.challenge refused: ${check.reason} (path=${JSON.stringify(tokenPath)})`);
+		sendNotification(extensionUuid, 'auth', { token: null });
+		// A peer asking us to read an arbitrary file is not the daemon;
+		// settle the gate so requests are refused rather than left waiting.
+		verificationGate().challengeRefused(check.reason);
+		return;
+	}
 	let token: string | null = null;
 	try {
 		const file = await eda.sys_FileSystem.readFileFromFileSystem(tokenPath);
@@ -469,7 +682,68 @@ async function answerAuthChallenge(extensionUuid: string, tokenPath: string): Pr
 		// Browser build, permission disabled, or the API is absent on this EDA
 		// version. token stays null.
 	}
-	sendNotification(extensionUuid, 'auth', { token });
+	let answer: Awaited<ReturnType<typeof buildExtensionAuthAnswer>>;
+	try {
+		answer = await buildExtensionAuthAnswer({ scheme, serverNonce }, token);
+	} catch (err) {
+		// Never leave the challenge unanswered: that only surfaces as a silent
+		// 15 s timeout (EasyEDA 3.2.206 hit this when crypto.subtle vanished).
+		// Log it and answer as a build that could not read the token.
+		bridgeLog(`auth: could not build the hmac-v1 answer: ${describeError(err)}`);
+		answer = await buildExtensionAuthAnswer({ scheme, serverNonce }, null);
+		token = null;
+	}
+	const gate = verificationGate();
+	if (answer.kind === 'hmac') {
+		(globalThis as any)[AUTH_STATE_KEY] = {
+			token,
+			serverNonce: serverNonce as string,
+			clientNonce: answer.clientNonce,
+		};
+		sendNotification(extensionUuid, 'auth', answer.data);
+		// The daemon now owes us auth.ok; the timer armed at the challenge
+		// settles the gate 'unverified' if it never comes (a silent rogue, or
+		// a daemon that sent the challenge and then died).
+		return;
+	}
+	sendNotification(extensionUuid, 'auth', answer.data);
+	if (token === null) {
+		// Nothing we could have checked: browser build or permission off.
+		// The daemon decides under its own policy (default: Origin trust).
+		gate.tokenUnreadable();
+	} else {
+		// We could read the token but the peer does not speak hmac-v1, so it
+		// cannot be verified (and we refuse to hand it the raw token).
+		gate.legacyPeer();
+	}
+}
+
+/**
+ * D1: verify the daemon's half of the mutual challenge. A valid MAC proves
+ * the peer can read the same ws-token file we did, i.e. it runs as this
+ * user — a rogue listener on the port cannot produce it.
+ */
+function handleAuthOk(mac: unknown): void {
+	const g = globalThis as any;
+	const state = g[AUTH_STATE_KEY] as { token: string; serverNonce: string; clientNonce: string } | null;
+	const gate = verificationGate();
+	if (!state) return; // auth.ok without a pending hmac exchange: ignore
+	if (typeof mac !== 'string') {
+		gate.authOkChecked(false);
+		return;
+	}
+	hmacSha256Hex(state.token, daemonMacMessage(state.clientNonce, state.serverNonce))
+		.then((expected) => {
+			const ok = mac === expected;
+			if (ok && gate.state() === 'pending') bridgeLog('daemon verified via hmac-v1 mutual auth');
+			gate.authOkChecked(ok);
+		})
+		.catch((err) => {
+			// HMAC failed (should not happen now that a pure fallback exists):
+			// we cannot check, so we do not trust.
+			bridgeLog(`auth: could not verify the daemon's mac: ${describeError(err)}`);
+			gate.authOkChecked(false);
+		});
 }
 
 /**
@@ -477,6 +751,9 @@ async function answerAuthChallenge(extensionUuid: string, tokenPath: string): Pr
  * Called when the active document changes, etc.
  */
 async function pushInstanceInfo(extensionUuid: string): Promise<void> {
+	if (!isConnected()) return;
+	// Same gate as requests: a refused peer gets no project name or tab list.
+	if (!allowsRequests(await verificationGate().verdict())) return;
 	if (!isConnected()) return;
 	const info = await getInstanceInfo();
 	sendNotification(extensionUuid, 'instanceInfo', info);
@@ -519,6 +796,12 @@ function connect(extensionUuid: string): void {
 	}, 10_000);
 
 	const wasConnectedBefore = (globalThis as any)[CONNECTED_EVER_KEY] === true;
+
+	// Fresh socket, fresh daemon-verification state (D1). Reset BEFORE
+	// registering so the gate is already idle when the first message
+	// (the daemon's auth.challenge) arrives, whatever order the wrapper
+	// fires open/message callbacks in.
+	resetDaemonAuthState();
 
 	try {
 		eda.sys_WebSocket.register(

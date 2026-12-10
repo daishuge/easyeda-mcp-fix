@@ -1,4 +1,5 @@
-import { homedir, platform } from 'node:os';
+import { createHash } from 'node:crypto';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 // State directory layout (overridable via EDA_BRIDGE_STATE_DIR).
@@ -7,18 +8,38 @@ export function stateDir(): string {
 	return process.env.EDA_BRIDGE_STATE_DIR || join(homedir(), '.easyeda-mcp');
 }
 
+// Production pipe name used by every fork release before 1.7.0. Keeping it
+// for the default state dir means a 1.7.0 proxy finds (and the singleton gate
+// sees) a still-running older daemon instead of starting a second one that
+// would fight it for the WebSocket port.
+export const LEGACY_WINDOWS_PIPE = '\\\\.\\pipe\\easyeda-bridge';
+
+/**
+ * True where the daemon's local socket is a Windows named pipe rather than a
+ * file. Pipes have no file to chmod, stat, watch or unlink, and vanish when
+ * their owning process exits, so the file-based safety nets are skipped there.
+ */
+export function usesNamedPipe(platform: NodeJS.Platform = process.platform): boolean {
+	return platform === 'win32';
+}
+
 // On Windows, Node's AF_UNIX support against filesystem paths is broken
-// (`net.Server.listen` returns EACCES on user-owned paths in Node 22+).
-// Windows Named Pipes are the proper Windows IPC and Node handles them
-// transparently via the same net.createServer/createConnection API.
-// The pid, log, and ws-token files still live under stateDir().
-export function socketPath(): string {
+// (`net.Server.listen` returns EACCES on user-owned paths in Node 22+), so the
+// daemon listens on a named pipe. EDA_BRIDGE_SOCKET_PATH overrides everything
+// (per-test isolation, #12). Otherwise the default state dir keeps the legacy
+// production pipe name, and any other state dir (EDA_BRIDGE_STATE_DIR) gets
+// its own pipe keyed on the dir, so a test can never bind the production pipe
+// even if it forgets the explicit override.
+export function socketPath(dir: string = stateDir(), platform: NodeJS.Platform = process.platform): string {
 	const override = process.env.EDA_BRIDGE_SOCKET_PATH;
 	if (override) return override;
-	if (platform() === 'win32') {
-		return '\\\\.\\pipe\\easyeda-bridge';
+	if (usesNamedPipe(platform)) {
+		// Windows paths are case-insensitive, so fold case before comparing/hashing.
+		if (dir.toLowerCase() === join(homedir(), '.easyeda-mcp').toLowerCase()) return LEGACY_WINDOWS_PIPE;
+		const key = createHash('sha256').update(dir.toLowerCase()).digest('hex').slice(0, 16);
+		return `\\\\.\\pipe\\easyeda-mcp-bridge-${key}`;
 	}
-	return join(stateDir(), 'bridge.sock');
+	return join(dir, 'bridge.sock');
 }
 
 export function pidPath(): string {
@@ -109,6 +130,16 @@ export interface ToolDescriptor {
 	name: string;
 	description: string;
 	inputSchema: Record<string, unknown>; // JSON Schema for the tool's arguments
+	// MCP tool annotations (Q3): readOnlyHint / destructiveHint /
+	// idempotentHint / openWorldHint. Optional so an older daemon paired with
+	// a newer proxy (or vice versa) keeps working.
+	annotations?: {
+		title?: string;
+		readOnlyHint?: boolean;
+		destructiveHint?: boolean;
+		idempotentHint?: boolean;
+		openWorldHint?: boolean;
+	};
 }
 
 // MCP `CallToolResult` shape, returned by every tool handler verbatim.

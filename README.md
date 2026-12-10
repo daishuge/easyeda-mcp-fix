@@ -1,7 +1,7 @@
 # Cameron EasyEDA MCP
 
 Maintained local extension fork: UUID `c875c7010e3047cab0e33fcf3fa6451f`, version
-1.5.19. This distinct identity isolates normal installation from malformed
+1.7.0 (our 1.5.19 fork merged with upstream `sheares/easyeda-mcp-fix` 1.6.9). This distinct identity isolates normal installation from malformed
 storage left under the historical upstream UUID; it does not edit or repair that database.
 
 Bug-fix fork of the EasyEDA Pro MCP bridge. Resolves silent BOM wipes, dead
@@ -56,6 +56,14 @@ fixes were verified in EasyEDA Pro 3.2.166 against vibe-micro P1.
 | 16 | Source-level `POUR` records load and save, but their copper fill can remain stale or empty, so connectivity and DRC disagree with the declared plane. | EasyEDA stores the editable pour boundary and the generated `POURED` fill as separate runtime primitives; loading source does not force a native rebuild. | `pcb_rebuild_pours` finds the target document's pours, calls the native rebuild path, and reports requested/rebuilt/empty/failed counts. The vibe-micro T11 acceptance rebuilt four of four pours with zero empty or failed fills. |
 | 17 | The Windows bridge daemon disappears roughly five seconds after a client connects, or a second launch silently replaces the production named pipe. | Windows named pipes do not have stable POSIX inode semantics, and binding a new pipe name does not provide the Unix-domain-socket singleton guarantee. | Skip inode monitoring for named pipes and use a PID/liveness singleton gate before binding on Windows. The full bridge suite now passes with the production daemon running: 140 tests, 138 pass, 0 fail, two POSIX-only skips. |
 | 18 | Extension Manager shows 1.5.16 while the runtime still reports 1.5.13 and lacks new handlers. | Measured historical package/file rows lacked the `uuid` index field. Native uninstall queries that field and misses the orphan rows; native import writes the new version index before `add` encounters the old package key. | Use a clearly identified local fork UUID through the normal installer, keep the historical extension inactive, and verify executing identity/build/capabilities. No private database writer or broad cache purge is used. |
+| 19 | Any local process that binds port 16168 during a reconnect gap can pose as the daemon, and the extension used to hand it the raw token. | The C4 challenge was one-way: the extension proved itself, the daemon never did. | Mutual hmac-v1 (upstream D1, 1.6.0-1.6.2): per-connection nonces, HMAC answers in both directions, the raw token never crosses the wire. The extension refuses every request until the daemon's `auth.ok` verifies (15 s window; a late valid `auth.ok` still upgrades the verdict). The token path is shape-validated before the extension reads it. |
+| 20 | EasyEDA Pro 3.2.206 refuses every request after a 15 s silence. | Its sandbox has `crypto.getRandomValues` but no `crypto.subtle`, so the HMAC answer threw and was never sent. | Pure SHA-256/HMAC fallback when `crypto.subtle` is missing (upstream 1.6.7); `crypto.subtle` is still used where it exists, so 3.2.166 is unaffected. A failure to build the answer is logged and answered as an unreadable token instead of timing out. |
+| 21 | A request could run against the wrong PCB when a document switch silently failed; a wedged call could block the tab or answer a request the daemon had already timed out. | `openDocument` can fail without throwing; a force-released queue slot's late task still ran. | Our exact-identity `switchToDocument` plus upstream's per-request active-document check (Q1); abandoned force-released slots stop all further `eda.*` calls and responses; nonce-prefixed request ids across daemon restarts; in-place `bridge.log` rotation. |
+| 22 | Three-layer version drift was invisible. | No layer reported its version. | `server_info` reports `daemonVersion`, each instance's `extensionUuid`, `extensionVersion` and EasyEDA `editorVersion`, plus `versionMismatch`; the daemon logs a warning on mismatch. `extension_runtime_info` still gives the authoritative buildTag. |
+| 23 | Default Gerber/ODB++ exports left out PLANE inner layers and used-but-hidden layers. | The fork's default set matched visible runtime types only. | Union of both fixes: runtime and document type spellings, PLANE, hidden-but-used layers, and the outline by id 11 or by name (`fab-layers.ts`). |
+| 24 | Region `ruleType`, via `viaType` and fill `fillMode` names were stored verbatim (regions saved an empty rule); fill/region replies echoed values EasyEDA did not keep. | Same dead-string bug as #4, for other enums; the SDK reply is the request, not the stored primitive. | Names convert to the numeric enum (unknown layer or enum names are plain errors); fill and region results are read back from the board with a `notApplied` list. |
+| 25 | A malformed rule configuration could corrupt EasyEDA's rule-config preference and hang Design Rules in every project. | `saveRuleConfiguration` accepts hand-built objects and fails half-way. | Structural guard on `save` and `overwrite_current` (empty categories/groups and rule sets without `editName` refused, `{config,name}` unwrapped); a failed write checks the stored list and returns repair steps. |
+| 26 | Bulk supplier swaps silently missed templated fields and had no backup; a forced netlist refresh could return the pre-edit fetch. | Matching used raw `={...}` values; the in-flight netlist promise was shared regardless of edits. | Swaps match resolved values (raw values are still what is written), snapshot the document or project first, and keep our different-Value guard. Netlist fetches carry a generation counter. Connectivity pin sweeps run at most 12 at a time. |
 
 The original six were live-verified on Splitflap Controller Board 3: DRC returns zero,
 connectivity queries return real nets in under a second, and the numeric
@@ -75,20 +83,60 @@ Deliberate limits, kept honest:
 
 ## Security audit
 
-[`AUDIT.md`](AUDIT.md) documents the whole codebase across the three layers
+[`AUDIT.md`](docs/dev-notes/AUDIT.md) documents the whole codebase across the three layers
 (MCP server, bridge daemon, EDA Pro extension) with severity ratings.
 Seven criticals were identified; all seven are resolved on this branch.
 
-C4 (WebSocket authentication) works as a challenge-response: the daemon
-writes a per-run random token (mode 0600, inside its 0700 state dir) and
-challenges every extension connection to read it back, proving the peer
-runs as the same user. A wrong answer always closes the socket. By default
-a connection that *cannot* read the token (the browser web app, or a
-desktop install without the extension's external interaction permission)
-is still accepted on Origin trust, matching pre-C4 behaviour. Set
-`EDA_WS_AUTH=require` in the daemon's environment to refuse
-unauthenticated connections entirely (hardened mode; desktop client only,
-and the extension's external interaction permission must be enabled).
+C4 (WebSocket authentication) is a mutual HMAC challenge-response
+(hmac-v1, upstream 1.6.0): the daemon writes a per-run random token (mode
+0600, inside its 0700 state dir, `~/.easyeda-mcp/ws-token`) and challenges
+every connection with a fresh nonce. The extension reads the token itself
+(path shape validated), answers with an HMAC over the nonces, and the
+daemon proves its own token knowledge back with a domain-separated HMAC
+the extension verifies. The raw token never crosses the wire. A wrong
+answer always closes the socket. No new secret or state file is involved:
+it is the same `ws-token` file the 1.5.x daemon already wrote.
+
+When the extension can read the token, it refuses every request from a
+daemon that has not proven itself (failed `auth.ok`, none within 15 s, or a
+peer without hmac-v1), with a clear error per call and one toast. A
+connection that cannot read the token (browser web app, or the external
+interaction permission off) has nothing to check and is still accepted on
+Origin trust. Set `EDA_WS_AUTH=require` in the daemon's environment to
+refuse those too.
+
+Upgrade order for 1.5.x to 1.7.0: the 1.7.0 daemon still accepts the
+legacy raw-token answer of a 1.5.x extension, but a 1.7.0 extension refuses
+all requests from a 1.5.x daemon. Rebuild, stop the old daemon (or call
+`bridge_restart` from a client running the new build), then import the
+1.7.0 `.eext`, and confirm with `server_info` (`versionMismatch:false`) and
+`extension_runtime_info`.
+
+Upstream's QA reports, audit and handover notes live in
+[`docs/dev-notes/`](docs/dev-notes/); the newcomer
+[student guide](docs/student-guide.md) and [`CLAUDE.md`](CLAUDE.md) are
+upstream's and describe the upstream package name and UUID, not this fork's.
+
+### Environment variables
+
+All knobs are daemon/server side; the extension has no environment access.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `EDA_BRIDGE_STATE_DIR` | `~/.easyeda-mcp` | State dir (socket, pid file, ws-token, bridge.log) |
+| `EDA_BRIDGE_SOCKET_PATH` | unset | Exact socket path or pipe name; overrides everything (per-test isolation). On Windows the default state dir keeps the pre-1.7 pipe `\\.\pipe\easyeda-bridge`; any other state dir gets `\\.\pipe\easyeda-mcp-bridge-<hash of the dir>` |
+| `EDA_WS_PORT` | `16168` | Daemon WS port. The extension always dials 16168, so changing this strands it: test use only |
+| `EDA_WS_AUTH` | unset | `require` refuses WS connections that do not prove token knowledge |
+| `EDA_WS_ALLOW_ALL_ORIGINS` | unset | `1` disables the WS Origin allowlist. Debugging only; the daemon logs a warning and `server_info` reports it |
+| `EDA_BRIDGE_IDLE_EXIT_SEC` | `5` | Daemon exits this many seconds after the last MCP client disconnects |
+| `EDA_REQUEST_TIMEOUT_MS` | `45000` | Per-RPC extension timeout; the MCP proxy's call timeout derives from it. `EASYEDA_REQUEST_TIMEOUT_MS` is an accepted alias |
+| `EDA_BACKUP_DIR` | `~/.easyeda-mcp-backup` | Git-tracked backup repo for destructive operations |
+
+### pcb-lint
+
+[`skills/pcb-lint/`](skills/pcb-lint/) (from upstream) is a Claude Code skill
+that runs schematic and PCB design-hygiene checks through this bridge and
+writes a scored report. See its [README](skills/pcb-lint/README.md).
 
 ## Install
 
@@ -97,7 +145,8 @@ git clone https://github.com/sheares/easyeda-mcp-fix.git
 cd easyeda-mcp-fix
 npm install
 npm test              # serial by default; see the focused memory-limited command below
-npm run build         # produces build/dist/cameron-easyeda-mcp_v1.5.19.eext
+npm run build         # produces build/dist/cameron-easyeda-mcp_v1.7.0.eext
+npm run smoke         # after a build: starts the bundled server and a temp-dir bridge
 ```
 
 Then in EasyEDA Pro:
@@ -114,8 +163,8 @@ Then in EasyEDA Pro:
    marketplace **Auto update** off for this maintained local package.
 4. Read `extension_runtime_info` through a fresh normal MCP client. Require the
    expected UUID/version and package-receipt buildTag, plus
-   `lib.footprint.create`, `lib.footprint.delete`, `editor.closeDocument`, and `extension.runtimeInfo`
-   in `supportedMethods`. An old extension must return `Unknown method`.
+   `lib.footprint.create`, `lib.footprint.delete`, `editor.closeDocument`, `extension.runtimeInfo`
+   and `pcb.pour.rebuild` in `supportedMethods`. An old extension must return `Unknown method`.
 5. After protecting open project work, cold restart EasyEDA and repeat the same
    runtime check. A successful build or version label alone is not acceptance.
 
@@ -175,7 +224,9 @@ src/
   lib/           schematic editing library (start at src/lib/README.md)
 docs/            .esch / .epcb / .epro file format reference
 examples/        working examples using the editing library
-tests/           84 tests (node --test, ts-node)
+tests/           node --test suites (ts-node) + smoke-bundle.js
+skills/pcb-lint/ Claude Code board-check skill (upstream)
+docs/dev-notes/  upstream audit, QA reports and handover notes
 ```
 
 ## Two distinct pieces

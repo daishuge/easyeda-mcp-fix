@@ -20,12 +20,14 @@ import { WebSocketServer, WebSocket } from 'ws';
 import type { IncomingMessage } from 'http';
 import { createServer as createNetServer, type Socket as NetSocket } from 'node:net';
 import { mkdir, unlink, writeFile, chmod, readFile } from 'node:fs/promises';
-import { statSync } from 'node:fs';
+import { statSync, fstatSync, copyFileSync, ftruncateSync } from 'node:fs';
 import { createConnection } from 'node:net';
-import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
+import { randomBytes, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import {
 	socketPath,
+	usesNamedPipe,
 	pidPath,
+	logPath,
 	stateDir,
 	wsPort,
 	wsTokenPath,
@@ -36,6 +38,16 @@ import {
 } from './protocol';
 import type { InstanceInfo, ToolContext } from './types';
 import { ToolRegistry } from './registry';
+import { createRequestIdGenerator } from './request-id';
+import { AUTH_SCHEME_HMAC_V1, extMacMessage, daemonMacMessage } from './auth-mac';
+
+// QA 2026-08-23 Major 1: injected by esbuild (config/esbuild.prod.ts) from
+// package.json, same define the MCP proxy uses. The daemon outlives rebuilds
+// (it idle-exits only when the last MCP client disconnects), so the version
+// that is actually resident must be observable from server_info.
+declare const __EASYEDA_MCP_VERSION__: string | undefined;
+const DAEMON_VERSION =
+	typeof __EASYEDA_MCP_VERSION__ !== 'undefined' && __EASYEDA_MCP_VERSION__ ? __EASYEDA_MCP_VERSION__ : '0.0.0-dev';
 
 const ALLOWED_ORIGIN_PATTERNS = [
 	/^https?:\/\/([a-z0-9-]+\.)*easyeda\.com(:\d+)?$/,
@@ -83,19 +95,44 @@ function tokenMatches(candidate: string): boolean {
 }
 
 /**
- * Returns the token string from an extension auth message, null if the
- * message is an auth message reporting "could not read the token file", or
- * undefined if the message is not an auth message at all.
+ * Parsed extension auth answer. Three shapes:
+ *   - hmac (D1, hmac-v1): the extension proves token knowledge with an HMAC
+ *     over the challenge nonces; the raw token never crosses the wire.
+ *   - legacy token string: an older .eext answering with the raw token.
+ *     Kept so a new daemon still authenticates a not-yet-reinstalled
+ *     extension.
+ *   - legacy null: "could not read the token file" (browser build, or the
+ *     external interaction permission is off).
+ * undefined = not an auth message at all.
  */
-function tryParseAuthToken(raw: string): string | null | undefined {
+type ParsedAuthAnswer =
+	| { kind: 'hmac'; clientNonce: string; mac: string }
+	| { kind: 'legacy'; token: string | null }
+	| undefined;
+
+function tryParseAuthAnswer(raw: string): ParsedAuthAnswer {
 	try {
 		const msg = JSON.parse(raw);
 		if (msg?.type !== 'auth') return undefined;
-		const t = msg?.data?.token;
-		return typeof t === 'string' ? t : null;
+		const d = msg?.data ?? {};
+		if (d.scheme === AUTH_SCHEME_HMAC_V1 && typeof d.clientNonce === 'string' && typeof d.mac === 'string') {
+			return { kind: 'hmac', clientNonce: d.clientNonce, mac: d.mac };
+		}
+		return { kind: 'legacy', token: typeof d.token === 'string' ? d.token : null };
 	} catch {
 		return undefined;
 	}
+}
+
+function hmacHex(token: string, message: string): string {
+	return createHmac('sha256', token).update(message).digest('hex');
+}
+
+/** Constant-time hex MAC comparison (hash both sides to fixed length first). */
+function macMatches(expectedHex: string, candidateHex: string): boolean {
+	const a = createHash('sha256').update(candidateHex).digest();
+	const b = createHash('sha256').update(expectedHex).digest();
+	return timingSafeEqual(a, b);
 }
 
 // Timeout for a single extension RPC round-trip. Multi-page netlist queries
@@ -129,16 +166,45 @@ const extensions = new Map<string, Extension>(); // instanceId → Extension
 const clients = new Map<string, McpClient>(); // clientId → McpClient
 const pendingExtRequests = new Map<string, PendingExtensionRequest>(); // internalId → pending
 
-let extRequestIdCounter = 0;
-function nextExtRequestId(): string {
-	return `d${++extRequestIdCounter}`;
-}
+// Per-run request id generator; see request-id.ts for the disjoint-prefix
+// rationale. 24 bits of entropy = negligible collision risk across a
+// machine's daemon runs, and stays readable in log lines.
+const nextExtRequestId = createRequestIdGenerator(randomBytes(3).toString('hex'));
 
 let idleExitTimer: ReturnType<typeof setTimeout> | null = null;
+
+// D6 follow-up (QA 2026-08-23 Minor 4): spawn.ts rotates bridge.log only when
+// it starts a daemon, and a daemon can stay resident for weeks, so also
+// rotate from inside. Our stdout/stderr ARE the log file (spawn.ts opens it
+// O_APPEND and hands us the fd), so copy-and-truncate works: copy to .1,
+// ftruncate our own fd 2 to zero, and O_APPEND carries on from offset 0.
+// Only when fd 2 really is that file (not a tty or a test pipe); best-effort.
+const LOG_ROTATE_BYTES = 5 * 1024 * 1024;
+const LOG_ROTATE_CHECK_EVERY = 256;
+let logCallsSinceCheck = 0;
+
+function maybeRotateLogInPlace(): void {
+	if (++logCallsSinceCheck < LOG_ROTATE_CHECK_EVERY) return;
+	logCallsSinceCheck = 0;
+	try {
+		const path = logPath();
+		const onDisk = statSync(path);
+		if (onDisk.size <= LOG_ROTATE_BYTES) return;
+		const ours = fstatSync(2);
+		if (ours.ino !== onDisk.ino || ours.dev !== onDisk.dev) return;
+		copyFileSync(path, `${path}.1`);
+		ftruncateSync(2, 0);
+		console.error(`[${new Date().toISOString()}] [daemon] bridge.log rotated in place (${onDisk.size} bytes moved to bridge.log.1)`);
+	} catch {
+		// Missing file, permissions, or a platform without O_APPEND semantics
+		// on truncate: spawn-time rotation still bounds the next run.
+	}
+}
 
 function log(...args: unknown[]): void {
 	const ts = new Date().toISOString();
 	console.error(`[${ts}] [daemon]`, ...args);
+	maybeRotateLogInPlace();
 }
 
 // -----------------------------------------------------------------------------
@@ -222,6 +288,7 @@ const toolContext: ToolContext = {
 	getConnectedCount: () => extensions.size,
 	isConnected: () => extensions.size > 0,
 	getPort: () => wsPort(),
+	getDaemonVersion: () => DAEMON_VERSION,
 	refreshAllInstanceInfo,
 	requestRestart: (delayMs = 100) => {
 		setTimeout(() => shutdown(0), delayMs).unref();
@@ -300,8 +367,14 @@ function disconnectClient(client: McpClient): void {
 function updateInstanceInfo(instanceId: string, data: Record<string, unknown>): void {
 	const ext = extensions.get(instanceId);
 	if (!ext) return;
-	if (data.extensionUuid !== undefined) ext.info.extensionUuid = data.extensionUuid as string;
-	if (data.extensionVersion !== undefined) ext.info.extensionVersion = data.extensionVersion as string;
+	if (typeof data.extensionUuid === 'string') ext.info.extensionUuid = data.extensionUuid;
+	if (typeof data.extensionVersion === 'string' && data.extensionVersion !== ext.info.extensionVersion) {
+		ext.info.extensionVersion = data.extensionVersion;
+		if (data.extensionVersion !== DAEMON_VERSION) {
+			log(`WARNING: extension ${instanceId} runs v${data.extensionVersion} but this daemon is v${DAEMON_VERSION}; reinstall the .eext or run bridge_restart so both layers match`);
+		}
+	}
+	if (typeof data.editorVersion === 'string') ext.info.editorVersion = data.editorVersion;
 	if (data.projectName !== undefined) ext.info.projectName = data.projectName as string;
 	if (data.currentDocument !== undefined) ext.info.currentDocument = data.currentDocument as string;
 	if (data.documentType !== undefined) ext.info.documentType = data.documentType as string;
@@ -462,6 +535,10 @@ function startWebSocketServer(): Promise<void> {
 			}
 			let authed = urlToken !== null;
 			let registered = false;
+			// Per-connection nonce for the hmac-v1 mutual challenge (D1). Fresh
+			// per socket so a captured MAC cannot be replayed on a later
+			// connection.
+			const serverNonce = randomBytes(16).toString('hex');
 
 			const registerExtension = (): void => {
 				const existing = extensions.get(instanceId);
@@ -478,14 +555,50 @@ function startWebSocketServer(): Promise<void> {
 				requestInstanceInfo(instanceId).catch(() => { /* non-critical */ });
 			};
 
+			// D2: the extension sends exactly one auth answer per challenge, so
+			// once we have seen it there is nothing left to probe for — without
+			// this flag, a connection that never authenticates (browser build,
+			// permission off: the DEFAULT posture) would tryParseAuthAnswer —
+			// a full JSON.parse — on EVERY message forever, double-parsing
+			// multi-MB document-source responses on the daemon thread.
+			let authAnswered = false;
+
 			ws.on('message', (data) => {
 				const raw = data.toString();
-				if (!authed) {
-					const token = tryParseAuthToken(raw);
-					if (token !== undefined) {
+				if (!authed && !authAnswered) {
+					const answer = tryParseAuthAnswer(raw);
+					if (answer !== undefined) {
+						authAnswered = true;
+						if (answer.kind === 'hmac') {
+							// D1 mutual auth: verify the extension's MAC over our
+							// nonce, then prove OUR token knowledge back so the
+							// extension can tell a real daemon from a rogue
+							// listener on this port.
+							const expected = wsAuthToken !== null
+								? hmacHex(wsAuthToken, extMacMessage(serverNonce, answer.clientNonce))
+								: null;
+							if (expected !== null && macMatches(expected, answer.mac)) {
+								authed = true;
+								log(`Extension verified via hmac-v1 (instance: ${instanceId})`);
+								// auth.ok goes out BEFORE registration: registering
+								// sends hello and an instance.getInfo request, and
+								// since 1.6.1 the extension holds requests until it
+								// has checked auth.ok, so the proof must precede them.
+								ws.send(JSON.stringify({
+									type: 'auth.ok',
+									mac: hmacHex(wsAuthToken!, daemonMacMessage(answer.clientNonce, serverNonce)),
+								}));
+								if (!registered) registerExtension();
+							} else {
+								log(`Extension hmac answer INVALID (instance: ${instanceId}), closing`);
+								ws.close(4003, 'invalid auth mac');
+							}
+							return;
+						}
+						const token = answer.token;
 						if (token !== null && tokenMatches(token)) {
 							authed = true;
-							log(`Extension token verified (instance: ${instanceId})`);
+							log(`Extension token verified (legacy raw-token answer; instance: ${instanceId})`);
 							if (!registered) registerExtension();
 						} else if (token !== null) {
 							log(`Extension answered the token challenge INCORRECTLY (instance: ${instanceId}), closing`);
@@ -498,9 +611,11 @@ function startWebSocketServer(): Promise<void> {
 						}
 						return;
 					}
-					// Non-auth traffic from a quarantined socket is dropped.
-					if (!registered) return;
 				}
+				// Non-auth traffic from a quarantined socket is dropped —
+				// including after a null/failed answer in require mode, where the
+				// close is still in flight.
+				if (!authed && !registered) return;
 				handleExtensionMessage(instanceId, ws, raw);
 			});
 
@@ -529,8 +644,10 @@ function startWebSocketServer(): Promise<void> {
 
 			// Challenge every connection; the answer only decides anything under
 			// EDA_WS_AUTH=require, but a correct answer is always logged and a
-			// wrong one always closes (see the C4 note above).
-			ws.send(JSON.stringify({ type: 'auth.challenge', tokenPath: wsTokenPath() }));
+			// wrong one always closes (see the C4 note above). scheme+serverNonce
+			// upgrade the exchange to hmac-v1 mutual auth (D1); an old .eext
+			// ignores them and answers with the raw token (legacy path above).
+			ws.send(JSON.stringify({ type: 'auth.challenge', tokenPath: wsTokenPath(), scheme: AUTH_SCHEME_HMAC_V1, serverNonce }));
 
 			if (WS_AUTH_REQUIRED && !authed) {
 				// Quarantine: not registered, no request routing, until the token
@@ -584,13 +701,19 @@ function startUdsServer(sockPath: string): Promise<void> {
 
 		server.on('error', (err) => reject(err));
 		server.listen(sockPath, () => {
-			// Restrict the socket to the owning user. The state dir is already
-			// 0700, but lock the socket file too as defence in depth (some
-			// platforms gate UDS connect on the socket's own mode). Best-effort:
-			// a chmod failure shouldn't stop the daemon from serving.
-			chmod(sockPath, 0o600).catch((err) => log('chmod socket failed:', err));
 			log(`UDS listening at ${sockPath}`);
-			startUdsFileMonitor(sockPath);
+			// A Windows named pipe has no file: nothing to chmod, and nothing
+			// that can be unlinked out from under us, so no monitor either.
+			// (Its stat would open a client connection to the pipe, and a busy
+			// pipe would read as "disappeared" and kill a healthy daemon.)
+			if (!usesNamedPipe()) {
+				// Restrict the socket to the owning user. The state dir is already
+				// 0700, but lock the socket file too as defence in depth (some
+				// platforms gate UDS connect on the socket's own mode). Best-effort:
+				// a chmod failure shouldn't stop the daemon from serving.
+				chmod(sockPath, 0o600).catch((err) => log('chmod socket failed:', err));
+				startUdsFileMonitor(sockPath);
+			}
 			resolve();
 		});
 
@@ -678,8 +801,12 @@ async function bindUdsWithSingletonCheck(): Promise<void> {
 		process.exit(0);
 	}
 
+	// A named pipe dies with its owner, so on Windows there is no stale file
+	// to clear; the retry alone covers an owner that exited mid-probe.
 	log(`Stale socket at ${sockPath} — unlinking and retrying.`);
-	try { await unlink(sockPath); } catch { /* noop */ }
+	if (!usesNamedPipe()) {
+		try { await unlink(sockPath); } catch { /* noop */ }
+	}
 	await startUdsServer(sockPath);
 }
 
@@ -742,7 +869,8 @@ function shutdown(code: number): void {
 		// Await the unlinks — exiting on the next line would abandon them,
 		// leaving a stale socket/pid file that costs every restart an
 		// EADDRINUSE → probe → unlink → rebind cycle.
-		void Promise.allSettled([unlink(socketPath()), unlink(pidPath()), unlink(wsTokenPath())])
+		const files = usesNamedPipe() ? [pidPath(), wsTokenPath()] : [socketPath(), pidPath(), wsTokenPath()];
+		void Promise.allSettled(files.map((f) => unlink(f)))
 			.then(() => process.exit(code));
 	};
 
@@ -782,7 +910,13 @@ async function main(): Promise<void> {
 	await writeFile(wsTokenPath(), wsAuthToken, { mode: 0o600 });
 	await startWebSocketServer();
 	await writeFile(pidPath(), String(process.pid));
-	log(`Daemon started (pid ${process.pid}, idle-exit ${idleExitSeconds()}s, tools=${registry.listDescriptors().length})`);
+	// Q5: this switch disables the last Origin-based control on the WS
+	// listener; under the default auth policy that leaves it fully
+	// unauthenticated. Make it impossible to have set and forgotten.
+	if (process.env.EDA_WS_ALLOW_ALL_ORIGINS === '1') {
+		log('WARNING: EDA_WS_ALLOW_ALL_ORIGINS=1 — the WS Origin allowlist is DISABLED and any local page or process may connect (subject to the auth policy). This is a debugging escape hatch; unset it for normal use.');
+	}
+	log(`Daemon v${DAEMON_VERSION} started (pid ${process.pid}, idle-exit ${idleExitSeconds()}s, tools=${registry.listDescriptors().length})`);
 	scheduleIdleExitCheck();
 }
 

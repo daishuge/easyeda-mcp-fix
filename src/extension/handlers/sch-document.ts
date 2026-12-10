@@ -2,6 +2,13 @@ import { fetchParsedNetlist, fetchPinNames, fetchRawNetlist, invalidateNetlistCa
 import { forEachSchematicPage } from './sch-page-walk';
 import { readComponentIdentity } from './sch-primitive-state';
 import { checkSchematicDrcWithDetails } from './sch-drc-details';
+import { mapWithConcurrency } from './concurrency';
+
+// D4: cap on concurrent getAllPinsByPrimitiveId calls during the
+// connectivity pin sweep. Unbounded, a 300-component board fired 300
+// simultaneous EDA API calls; the renderer's tolerance for that is exactly
+// the kind of thing that degrades unpredictably across builds.
+const PIN_FETCH_CONCURRENCY = 12;
 
 export const schDocumentHandlers: Record<string, (params: Record<string, any>) => Promise<any>> = {
 	'sch.document.save': async () => {
@@ -61,14 +68,15 @@ export const schDocumentHandlers: Record<string, (params: Record<string, any>) =
 		await forEachSchematicPage(async () => {
 			const pageComponents = await eda.sch_PrimitiveComponent.getAll(ESCH_PrimitiveComponentType.COMPONENT, false);
 			if (!Array.isArray(pageComponents)) return;
-			await Promise.all(
-				pageComponents.map(async (comp: any) => {
-					const { uniqueId, primitiveId } = readComponentIdentity(comp);
-					if (!uniqueId || !primitiveId) return;
-					uniqueToPrimitive[uniqueId] = primitiveId;
-					pinNamesMap[uniqueId] = await fetchPinNames(primitiveId);
-				}),
-			);
+			// Bounded fan-out (D4): same work as the old Promise.all, at most
+			// PIN_FETCH_CONCURRENCY pin fetches in flight. Identity is read
+			// through readComponentIdentity (state getters, not stale fields).
+			await mapWithConcurrency(pageComponents, PIN_FETCH_CONCURRENCY, async (comp: any) => {
+				const { uniqueId, primitiveId } = readComponentIdentity(comp);
+				if (!uniqueId || !primitiveId) return;
+				uniqueToPrimitive[uniqueId] = primitiveId;
+				pinNamesMap[uniqueId] = await fetchPinNames(primitiveId);
+			});
 		});
 
 		// 2b. If depth > 1 and designators specified, expand designator set by BFS through $-prefixed nets

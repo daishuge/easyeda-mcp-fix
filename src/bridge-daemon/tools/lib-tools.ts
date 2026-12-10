@@ -2,11 +2,13 @@ import { z } from 'zod';
 import type { ToolDef, ToolContext } from '../types';
 import { withInstanceParam } from './query-params';
 import { confirmedFootprintDeletion } from '../../lib/footprint-delete-guard';
+import * as ANN from './annotations';
 
 export function libTools(ctx: ToolContext): ToolDef[] {
 	return [
 		{
 			name: 'lib_search_device',
+			annotations: ANN.READ_ONLY_OPEN_WORLD,
 			description: 'Search the component library for devices by keyword. Returns a list of matching components with their UUIDs, names, descriptions, and package info.',
 			inputShape: withInstanceParam({
 				key: z.string().describe('Search keyword (e.g. "2.2k resistor", "STM32F103", "0805 capacitor")'),
@@ -22,6 +24,7 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'lib_get_device',
+			annotations: ANN.READ_ONLY,
 			description: 'Get detailed information about a specific device by its UUID, including symbol, footprint, and all properties',
 			inputShape: withInstanceParam({
 				deviceUuid: z.string().describe('The device UUID'),
@@ -35,6 +38,7 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'lib_get_device_by_lcsc',
+			annotations: ANN.READ_ONLY_OPEN_WORLD,
 			description: 'Get device(s) by LCSC C-number(s). Useful for finding specific components like "C17414" for a 2.2k resistor.',
 			inputShape: withInstanceParam({
 				lcscIds: z
@@ -50,6 +54,7 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'lib_get_system_library_uuid',
+			annotations: ANN.READ_ONLY,
 			description: 'Get the UUID of the system (built-in) component library',
 			inputShape: withInstanceParam({}),
 			handler: async ({ instance_id }) => {
@@ -60,6 +65,7 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'lib_get_all_libraries',
+			annotations: ANN.READ_ONLY,
 			description: 'Get a list of all available component libraries with their UUIDs and names',
 			inputShape: withInstanceParam({}),
 			handler: async ({ instance_id }) => {
@@ -70,6 +76,7 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'lib_get_personal_library_uuid',
+			annotations: ANN.READ_ONLY,
 			description: 'Get the UUID of the user\'s personal library (returns undefined on private deployments)',
 			inputShape: withInstanceParam({}),
 			handler: async ({ instance_id }) => {
@@ -80,6 +87,7 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'lib_get_project_library_uuid',
+			annotations: ANN.READ_ONLY,
 			description: 'Get the UUID of the current project\'s library (returns undefined if no project is open)',
 			inputShape: withInstanceParam({}),
 			handler: async ({ instance_id }) => {
@@ -92,6 +100,7 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'lib_symbol_create',
+			annotations: ANN.WRITE_CREATE,
 			description: 'Create an empty symbol in a writable personal/team/project library. Use lib_symbol_update_document_source immediately afterward to supply the complete .esym source. Returns the new symbol UUID.',
 			inputShape: withInstanceParam({
 				libraryUuid: z.string().describe('Writable destination library UUID'),
@@ -113,6 +122,7 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'lib_symbol_get',
+			annotations: ANN.READ_ONLY,
 			description: 'Get a library symbol\'s metadata (name, classification, description) by UUID. Does NOT return the .esym source — use lib_symbol_open_in_editor + document_get_source for that.',
 			inputShape: withInstanceParam({
 				symbolUuid: z.string().describe('Symbol UUID'),
@@ -126,6 +136,7 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'lib_symbol_copy',
+			annotations: ANN.WRITE_CREATE,
 			description: 'Copy a library symbol from one library to another (e.g. system → personal). Returns the new symbol UUID. Fails if newSymbolName collides in the target library.',
 			inputShape: withInstanceParam({
 				symbolUuid: z.string().describe('Source symbol UUID'),
@@ -147,6 +158,7 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'lib_symbol_delete',
+			annotations: ANN.DESTRUCTIVE,
 			description:
 				'Delete a library symbol. IRREVERSIBLE: no undo, and no backup snapshot is taken (library assets are not documents). Fetch and save the symbol source with lib_symbol_get first if you may need to restore it. Returns boolean success.',
 			inputShape: withInstanceParam({
@@ -161,7 +173,8 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'lib_symbol_open_in_editor',
-			description: 'Open a library symbol in the EasyEDA editor as a tab. Returns the new tabId — use that as the document UUID for document_get_source.',
+			annotations: ANN.NAV,
+			description: 'Open a library symbol in the EasyEDA editor as a tab. Returns the new tabId — use that as the document UUID for document_get_source. Only symbols in a personal, team or project library can be opened; EDA Pro refuses system-library symbols (the call errors rather than returning a tabId), so lib_symbol_copy one into your own library first.',
 			inputShape: withInstanceParam({
 				symbolUuid: z.string().describe('Symbol UUID'),
 				libraryUuid: z.string().describe('Library UUID containing the symbol'),
@@ -180,7 +193,8 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'lib_symbol_update_document_source',
-			description: 'Replace a library symbol\'s entire .esym source. The symbol must live in a library you can write to (personal/team/project). Returns boolean success.',
+			annotations: ANN.DESTRUCTIVE,
+			description: 'Replace a library symbol\'s entire .esym source. IRREVERSIBLE: no undo, and no backup snapshot is taken (library assets are not documents). Fetch and save the current source with lib_symbol_get first if you may need to restore it. The symbol must live in a library you can write to (personal/team/project). Returns boolean success.',
 			inputShape: withInstanceParam({
 				symbolUuid: z.string().describe('Symbol UUID'),
 				libraryUuid: z.string().describe('Library UUID containing the symbol'),
@@ -201,6 +215,7 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'lib_footprint_create',
+			annotations: ANN.WRITE_CREATE,
 			description: 'Create an empty footprint in an explicitly selected writable personal/team/project library using the public SDK. Returns the native footprint UUID, or null when the SDK returns no UUID. Use lib_get_project_library_uuid for the current project library; then lib_footprint_get/open_in_editor and document_get_source for independent readback. Populate pads with lib_footprint_update_document_source; this call does not assign a device or create PCB pads.',
 			inputShape: withInstanceParam({
 				libraryUuid: z.string().min(1).describe('Explicit writable destination library UUID'),
@@ -222,6 +237,7 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'lib_footprint_delete',
+			annotations: ANN.DESTRUCTIVE,
 			description: 'IRREVERSIBLE: delete one explicitly identified library footprint using the public SDK. No automatic backup or undo. First verify lib_footprint_get, open it with lib_footprint_open_in_editor and save document_get_source plus metadata/library UUID outside the application. Repeat the exact footprintUuid as confirmFootprintUuid. Never delete a referenced production asset as a test. Returns the native boolean unchanged.',
 			inputShape: withInstanceParam({
 				footprintUuid: z.string().min(1).describe('Exact footprint UUID to delete'),
@@ -237,23 +253,25 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'lib_footprint_get',
-			description: 'Get a library footprint\'s metadata (name, classification, description) by UUID. Does NOT return the footprint source — use lib_footprint_open_in_editor + document_get_source for that.',
+			annotations: ANN.READ_ONLY,
+			description: 'Get a library footprint\'s metadata (uuid, library, name, classification, description) by UUID. Read the source itself by opening the footprint with lib_footprint_open_in_editor and calling document_get_source on the returned tabId.',
 			inputShape: withInstanceParam({
 				footprintUuid: z.string().describe('Footprint UUID'),
-				libraryUuid: z.string().optional().describe('Library UUID (defaults to system library)'),
+				libraryUuid: z.string().optional().describe('Library UUID containing the footprint (defaults to the system library)'),
 			}),
 			handler: async ({ footprintUuid, libraryUuid, instance_id }) => {
 				const result = await ctx.sendToExtension('lib.footprint.get', { footprintUuid, libraryUuid, instance_id });
-				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+				return { content: [{ type: 'text', text: JSON.stringify(result ?? null, null, 2) }] };
 			},
 		},
 
 		{
 			name: 'lib_footprint_open_in_editor',
-			description: 'Open a library footprint in the EasyEDA editor as a tab. Returns the new tabId — use that as the document UUID for document_get_source.',
+			annotations: ANN.NAV,
+			description: 'Open a library footprint in the EasyEDA editor as a tab. Returns the new tabId: use it as the document UUID for document_get_source / document_save_to_file. Only footprints in a personal, team or project library can be opened (system-library ones are refused).',
 			inputShape: withInstanceParam({
 				footprintUuid: z.string().describe('Footprint UUID'),
-				libraryUuid: z.string().describe('Library UUID containing the footprint'),
+				libraryUuid: z.string().describe('Library UUID containing the footprint (see lib_get_project_library_uuid / lib_get_personal_library_uuid)'),
 				splitScreenId: z.string().optional().describe('Split screen ID (defaults to last-focused split)'),
 			}),
 			handler: async ({ footprintUuid, libraryUuid, splitScreenId, instance_id }) => {
@@ -269,11 +287,12 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'lib_footprint_update_document_source',
-			description: 'Replace a library footprint\'s entire source. The footprint must live in a library you can write to (personal/team/project). Returns boolean success.',
+			annotations: ANN.DESTRUCTIVE,
+			description: 'Replace a library footprint\'s entire source. IRREVERSIBLE: no undo, and no backup snapshot is taken (library assets are not documents). Read and save the current source first (lib_footprint_open_in_editor + document_save_to_file). The footprint must live in a library you can write to (personal/team/project). Returns boolean success.',
 			inputShape: withInstanceParam({
 				footprintUuid: z.string().describe('Footprint UUID'),
-				libraryUuid: z.string().describe('Library UUID containing the footprint'),
-				documentSource: z.string().describe('New footprint source (same format as document_get_source)'),
+				libraryUuid: z.string().describe('Library UUID containing the footprint (see lib_get_project_library_uuid / lib_get_personal_library_uuid)'),
+				documentSource: z.string().describe('New footprint source (same format document_get_source returns for the open footprint)'),
 			}),
 			handler: async ({ footprintUuid, libraryUuid, documentSource, instance_id }) => {
 				const result = await ctx.sendToExtension('lib.footprint.updateDocumentSource', {
@@ -290,6 +309,7 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'lib_device_create',
+			annotations: ANN.WRITE_CREATE,
 			description: 'Create a device in a writable library and bind it to an existing symbol, footprint and optional 3D model. Returns the new device UUID.',
 			inputShape: withInstanceParam({
 				libraryUuid: z.string().describe('Writable destination library UUID'),
@@ -326,6 +346,7 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'lib_device_copy',
+			annotations: ANN.WRITE_CREATE,
 			description: 'Copy a library device from one library to another. Returns the new device UUID. Whether the device\'s symbol/footprint are deep-copied or referenced cross-library is yet to be confirmed empirically.',
 			inputShape: withInstanceParam({
 				deviceUuid: z.string().describe('Source device UUID'),
@@ -347,6 +368,7 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'lib_device_modify',
+			annotations: ANN.WRITE_MODIFY,
 			description: 'Modify a library device — re-bind its symbol/footprint, or change name/classification/description/properties. Pass only the fields you want to change. Pass null to clear an optional field. Use the `association` arg to swap to a different symbol or footprint UUID.',
 			inputShape: withInstanceParam({
 				deviceUuid: z.string().describe('Device UUID'),
@@ -390,6 +412,7 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'lib_device_delete',
+			annotations: ANN.DESTRUCTIVE,
 			description:
 				'Delete a library device. Does NOT delete its referenced symbol/footprint. IRREVERSIBLE: no undo, and no backup snapshot is taken (library assets are not documents). Record the device data with lib_get_device first if you may need to restore it. Returns boolean success.',
 			inputShape: withInstanceParam({

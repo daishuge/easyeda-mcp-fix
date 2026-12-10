@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { ToolDef, ToolContext } from '../types';
+import * as ANN from './annotations';
 
 /**
  * Built-in tools that previously lived in mcp-server/index.ts. These are
@@ -10,21 +11,29 @@ export function builtinTools(ctx: ToolContext): ToolDef[] {
 	return [
 		{
 			name: 'server_info',
-			description: 'Get MCP server status: WebSocket port, connection state, connected instances, and allowed origins',
+			annotations: ANN.READ_ONLY,
+			description: 'Get MCP server status: daemon version, WebSocket port, connection state, connected instances (each with the version of the .eext it runs and the EasyEDA editor version), and allowed origins. versionMismatch is true when any connected extension runs a different version from the daemon; fix with a .eext reinstall (bump the version first, EasyEDA ignores same-version reinstalls) and/or bridge_restart.',
 			inputShape: {},
 			handler: async () => {
 				const instances = ctx.getConnectedInstances();
+				const daemonVersion = ctx.getDaemonVersion();
+				const versionMismatch = instances.some(
+					(info) => info.extensionVersion !== undefined && info.extensionVersion !== daemonVersion,
+				);
 				return {
 					content: [{
 						type: 'text' as const,
 						text: JSON.stringify({
+							daemonVersion,
+							versionMismatch,
 							wsPort: ctx.getPort(),
 							extensionConnected: ctx.isConnected(),
 							connectedInstanceCount: instances.length,
 							instances: instances.map((info) => ({
 								instanceId: info.instanceId,
 								extensionUuid: info.extensionUuid,
-								extensionVersion: info.extensionVersion,
+								extensionVersion: info.extensionVersion ?? 'unknown (pre-1.6.1 extension)',
+								editorVersion: info.editorVersion ?? 'unknown',
 								projectName: info.projectName,
 								currentDocument: info.currentDocument,
 								documentType: info.documentType,
@@ -37,6 +46,7 @@ export function builtinTools(ctx: ToolContext): ToolDef[] {
 		},
 		{
 			name: 'bridge_restart',
+			annotations: ANN.DESTRUCTIVE,
 			description: `Restart the EasyEDA bridge daemon. Use this only after the bridge-daemon code itself
 has changed (new tools, fixed handler logic, etc.) and you want the new code loaded without manually
 killing the process.
@@ -80,6 +90,7 @@ Returns { ok, pidWas, message } before the daemon exits (~100ms grace for respon
 		},
 		{
 			name: 'list_instances',
+			annotations: ANN.READ_ONLY,
 			description: 'List all connected EasyEDA Pro instances with their current state (project, active document, open tabs). Use this to find the instance_id you need for other tools when multiple instances are connected.',
 			inputShape: {},
 			handler: async () => {

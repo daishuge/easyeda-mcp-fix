@@ -9,7 +9,7 @@ const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
 const ctx: ToolContext = {
 	async sendToExtension(method, params) { calls.push({ method, params }); return { primitiveId: 'native-polyline' }; },
 	getConnectedInstances: () => [], getConnectedCount: () => 0, isConnected: () => false,
-	getPort: () => 0, refreshAllInstanceInfo: async () => {}, requestRestart: () => {},
+	getPort: () => 0, getDaemonVersion: () => '0.0.0-test', refreshAllInstanceInfo: async () => {}, requestRestart: () => {},
 };
 const tools = writeTools(ctx);
 const tool = tools.find(({ name }) => name === 'pcb_create_polyline_track')!;

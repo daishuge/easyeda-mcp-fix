@@ -29,30 +29,6 @@ import { editorTools } from './tools/editor-tools';
 import { fileManagerTools } from './tools/file-manager-tools';
 import { schemaTools } from './tools/schema-tools';
 
-/**
- * Keep every handler response valid at the MCP boundary.
- *
- * Several EasyEDA APIs legitimately return undefined when an optional object
- * does not exist. JSON.stringify(undefined) is also undefined, so handlers
- * that wrapped it in a text block produced `{ type: "text" }` on the wire.
- * The MCP SDK rejects that whole tool response because text is mandatory.
- * Normalise the value here so one host API cannot poison the protocol.
- */
-function normalizeResult(result: CallToolResult): CallToolResult {
-	if (!result || !Array.isArray(result.content)) {
-		throw new Error('Tool handler returned an invalid MCP result: content must be an array.');
-	}
-	return {
-		...result,
-		content: result.content.map((block) => {
-			if (block && block.type === 'text' && typeof (block as any).text !== 'string') {
-				return { ...block, text: (block as any).text == null ? 'null' : String((block as any).text) };
-			}
-			return block;
-		}),
-	};
-}
-
 interface RegistryEntry {
 	def: ToolDef;
 	descriptor: ToolDescriptor;
@@ -102,6 +78,7 @@ export class ToolRegistry {
 			name: def.name,
 			description: def.description,
 			inputSchema: jsonSchema,
+			...(def.annotations ? { annotations: def.annotations } : {}),
 		};
 	}
 
@@ -114,6 +91,71 @@ export class ToolRegistry {
 		if (!entry) {
 			throw new Error(`Unknown tool: ${name}`);
 		}
-		return normalizeResult(await entry.def.handler(args));
+		return annotateOversizedResult(name, args, ensureTextBlocks(await entry.def.handler(args)));
 	}
+}
+
+/**
+ * Keep every handler response valid at the MCP boundary (fork fix #9).
+ *
+ * Several EasyEDA APIs legitimately resolve with nothing when an optional
+ * object does not exist. JSON.stringify(undefined) is also undefined, so
+ * handlers that wrapped it in a text block produced `{ type: "text" }` on the
+ * wire and the MCP SDK rejected the whole tool response. A missing text
+ * becomes "null"; any other non-string text is stringified. A result without
+ * a content array is a handler bug and is reported as one. A result that is
+ * already valid is returned as the same object.
+ */
+export function ensureTextBlocks(result: CallToolResult): CallToolResult {
+	if (!result || !Array.isArray(result.content)) {
+		throw new Error('Tool handler returned an invalid MCP result: content must be an array.');
+	}
+	const content = result.content;
+	if (content.every((b) => b?.type !== 'text' || typeof (b as any).text === 'string')) return result;
+	return {
+		...result,
+		content: content.map((block) => {
+			if (block && block.type === 'text' && typeof (block as any).text !== 'string') {
+				return { ...block, text: (block as any).text == null ? 'null' : String((block as any).text) };
+			}
+			return block;
+		}),
+	};
+}
+
+/** Above this many bytes of text content, a result gets a cost note appended. */
+export const OVERSIZED_RESULT_BYTES = 100 * 1024;
+
+/**
+ * QA 2026-08-23 Minor 6: there is deliberately no hard cap on result size
+ * (truncating a document source or a primitive dump would either corrupt a
+ * round-trip or make large boards unreadable), but a caller should at least
+ * be told when a result was expensive and how to narrow the next one. The
+ * note is a SEPARATE content block so the first block stays byte-identical
+ * and parseable.
+ */
+export function annotateOversizedResult(
+	name: string,
+	args: Record<string, unknown>,
+	result: CallToolResult,
+): CallToolResult {
+	const content = Array.isArray(result?.content) ? result.content : null;
+	if (!content) return result;
+	let bytes = 0;
+	for (const block of content) {
+		if (block && block.type === 'text' && typeof block.text === 'string') bytes += Buffer.byteLength(block.text, 'utf8');
+	}
+	if (bytes <= OVERSIZED_RESULT_BYTES) return result;
+	const kb = Math.round(bytes / 1024);
+	const narrowed = args.fields !== undefined || args.limit !== undefined || args.filter !== undefined;
+	const hint = narrowed
+		? 'It is already narrowed with fields/filter/limit; tighten them further if you do not need all of this.'
+		: 'If this tool accepts fields, filter or limit, pass them to return only what you need; for raw document sources prefer document_save_to_file and read the file on disk.';
+	return {
+		...result,
+		content: [
+			...content,
+			{ type: 'text', text: `NOTE: ${name} returned about ${kb} KB, which costs context every time it is read. ${hint}` },
+		],
+	};
 }

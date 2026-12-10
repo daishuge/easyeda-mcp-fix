@@ -1,4 +1,5 @@
 import { csvToRows } from './csv';
+import { selectFabLayers, type FabLayerInfo } from './fab-layers';
 
 async function fileToBase64(file: File): Promise<string> {
 	return new Promise((resolve, reject) => {
@@ -48,49 +49,13 @@ function withExportTimeout<T>(promise: Promise<T>, apiName: string): Promise<T> 
 	});
 }
 
-// Standard fab-layer types we want included by default when no explicit
-// `layers` list is supplied. Without this, EasyEDA's getGerberFile /
-// getOpenDatabaseDoublePlusFile only emit Top+Bottom copper — inner copper
-// layers go missing even on 4L+ boards.
-//
-// TWO SETS OF NAMES, and getting this wrong is silent. The *document* serialisation
-// spells the layer types TOP / BOTTOM / TOP_SILK / TOP_SOLDER_MASK / OUTLINE, but
-// eda.pcb_Layer.getAllLayers() at RUNTIME returns SIGNAL for every copper layer,
-// SILKSCREEN for both silk layers, SOLDER_MASK / PASTE_MASK for both of each, and
-// plain OTHER for the board outline. Matching only the document names therefore let
-// exactly the copper through and dropped silkscreen, both solder masks, both paste
-// masks and the board outline — a package that looks complete in the file list and is
-// not manufacturable. Measured on a 4-layer board 2026-09-05: the default export
-// produced 4 copper + 3 drill files and nothing else.
-//
-// Both spellings are accepted so this keeps working if a build reports either.
-const DEFAULT_FAB_LAYER_TYPES = new Set([
-	// runtime spellings
-	'SIGNAL',        // every copper layer, inner ones included
-	'SILKSCREEN',
-	'SOLDER_MASK',
-	'PASTE_MASK',
-	// document spellings, kept as a fallback
-	'TOP', 'BOTTOM',
-	'TOP_SILK', 'BOT_SILK',
-	'TOP_SOLDER_MASK', 'BOT_SOLDER_MASK',
-	'TOP_PASTE_MASK', 'BOT_PASTE_MASK',
-	'OUTLINE',
-]);
-
-// The board outline is reported with type 'OTHER' at runtime, which it shares with
-// Multi-Layer, Document, Mechanical and Ratline — none of which belong in a fab
-// package. It has to be picked out by name instead of by type.
-const OUTLINE_NAME = /board\s*outline/i;
-
+// Default layer list for gerber / ODB++ when the caller supplies none. Older
+// EasyEDA builds emitted only Top+Bottom copper without one; an explicit list
+// behaves the same on every build. Selection logic, including the fork's runtime-vs-document type
+// spellings and the outline-by-name fallback, lives in fab-layers.ts.
 async function defaultEnabledFabLayers(mirrorKey: 'isMirror' | 'mirror'): Promise<Array<Record<string, unknown>>> {
-	const all = (await eda.pcb_Layer.getAllLayers()) as Array<{
-		id: number; name?: string; type: string; layerStatus: number;
-	}>;
-	return all
-		.filter((l) => l.layerStatus === 1
-			&& (DEFAULT_FAB_LAYER_TYPES.has(l.type) || OUTLINE_NAME.test(l.name ?? '')))
-		.map((l) => ({ layerId: l.id, [mirrorKey]: false }));
+	const all = (await eda.pcb_Layer.getAllLayers()) as FabLayerInfo[];
+	return selectFabLayers(all, mirrorKey);
 }
 
 export const manufactureHandlers: Record<string, (params: Record<string, any>) => Promise<any>> = {

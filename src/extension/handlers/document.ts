@@ -1,7 +1,9 @@
+import { toPolygonSource } from './pcb-params';
+
 export const documentHandlers: Record<string, (params: Record<string, any>) => Promise<any>> = {
 	// === Document ===
 
-	// save() takes no arguments as of pro-api-types 0.3.5: it saves the active
+	// save() takes no arguments (pro-api-types 0.3.5 through 0.4.26): it saves the active
 	// document, which the request queue's switchToDocument has already selected.
 	'pcb.document.save': async () => {
 		return eda.pcb_Document.save();
@@ -84,7 +86,10 @@ export const documentHandlers: Record<string, (params: Record<string, any>) => P
 			params.x,
 			params.y,
 			params.rotation,
-			params.pad,
+			// POLYGON pads take a polygon source; accept the ergonomic [{x, y}] form.
+			Array.isArray(params.pad) && params.pad[0] === 'POLYGON'
+				? ['POLYGON', toPolygonSource(params.pad[1])]
+				: params.pad,
 			params.net,
 			params.hole,
 			params.holeOffsetX,

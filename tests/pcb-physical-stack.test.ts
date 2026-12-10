@@ -13,7 +13,7 @@ function createContext(calls: Array<{ method: string; params?: Record<string, un
 		getConnectedInstances: () => [],
 		getConnectedCount: () => 0,
 		isConnected: () => false,
-		getPort: () => 0,
+		getPort: () => 0, getDaemonVersion: () => '0.0.0-test',
 		refreshAllInstanceInfo: async () => {},
 		requestRestart: () => {},
 	};

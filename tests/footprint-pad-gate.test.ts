@@ -10,7 +10,7 @@ import { writeTools } from '../src/bridge-daemon/tools/write-tools';
 const methods = ['pcb.create.pad', 'pcb.get.pad', 'pcb.getAll.pad', 'pcb.modify.pad', 'pcb.delete.pad'];
 const context = (sendToExtension: any): any => ({sendToExtension,
 	getConnectedInstances: () => [], getConnectedCount: () => 0, isConnected: () => false,
-	getPort: () => 16168, refreshAllInstanceInfo: async () => {}, requestRestart: () => {}});
+	getPort: () => 16168, getDaemonVersion: () => '0.0.0-test', refreshAllInstanceInfo: async () => {}, requestRestart: () => {}});
 const tool = writeTools(context(async () => null)).find(row => row.name === 'pcb_create_pad')!;
 const schema = z.object(tool.inputShape!);
 const mask = {topSolderMask: 1.9685039370078743, bottomSolderMask: 1.9685039370078743,

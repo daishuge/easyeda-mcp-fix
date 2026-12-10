@@ -2,10 +2,13 @@ import { z } from 'zod';
 import { readFile } from 'node:fs/promises';
 import type { ToolDef, ToolContext } from '../types';
 import { withDocumentParam } from './query-params';
+import * as ANN from './annotations';
 import {
 	parseEschSource,
 	parseEsymSource,
 	parseEpcbSource,
+	isPipeFormatSource,
+	validatePipeSource,
 	logDiscovery,
 	type ValidationReport,
 } from '../../lib/schema';
@@ -27,6 +30,7 @@ export async function validateSchematicSource(
 	source: string,
 	context: { projectUuid?: string; documentUuid?: string },
 ): Promise<ValidationReport> {
+	if (isPipeFormatSource(source)) return validatePipeSource(source, 'esch');
 	const { report } = parseEschSource(source);
 	if (report.samples.unknownTags.length > 0) {
 		try {
@@ -43,6 +47,7 @@ export async function validateSymbolSource(
 	source: string,
 	context: { projectUuid?: string; documentUuid?: string },
 ): Promise<ValidationReport> {
+	if (isPipeFormatSource(source)) return validatePipeSource(source, 'esym');
 	const { report } = parseEsymSource(source);
 	if (report.samples.unknownTags.length > 0) {
 		try {
@@ -58,6 +63,7 @@ export async function validatePcbSource(
 	source: string,
 	context: { projectUuid?: string; documentUuid?: string },
 ): Promise<ValidationReport> {
+	if (isPipeFormatSource(source)) return validatePipeSource(source, 'epcb');
 	const { report } = parseEpcbSource(source);
 	if (report.samples.unknownTags.length > 0) {
 		try {
@@ -148,6 +154,7 @@ export function schemaTools(ctx: ToolContext): ToolDef[] {
 	return [
 		{
 			name: 'document_validate',
+			annotations: ANN.READ_ONLY,
 			description: `Validate a document's source against the Zod-backed EasyEDA schema.
 Runs on the currently active document by default, or on a local file if filePath is provided.
 Schematic (.esch, documentType=1) and PCB (.epcb, documentType=3) documents are validated;

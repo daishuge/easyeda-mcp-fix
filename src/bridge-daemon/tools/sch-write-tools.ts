@@ -1,12 +1,14 @@
 import { z } from 'zod';
 import type { ToolDef, ToolContext } from '../types';
 import { withDocumentParam } from './query-params';
-import { backupDocument, formatBackupSummary } from '../backup';
+import { backupDocument, backupProject, formatBackupSummary, resolveProjectUuid, type BackupResult } from '../backup';
+import * as ANN from './annotations';
 
 export function schWriteTools(ctx: ToolContext): ToolDef[] {
 	return [
 		{
 			name: 'sch_create_component',
+			annotations: ANN.WRITE_CREATE,
 			description: 'Create a schematic component from a library device reference. Use lib_search_device or lib_get_device_by_lcsc first to get the component object. IMPORTANT: The component object must include uuid, symbolUuid, footprintUuid, AND libraryUuid — passing only {deviceUuid, libraryUuid} will fail with a validation error. Pass the full object returned by lib_get_device_by_lcsc with libraryUuid added (from lib_get_system_library_uuid).',
 			inputShape: withDocumentParam({
 				component: z
@@ -60,6 +62,7 @@ export function schWriteTools(ctx: ToolContext): ToolDef[] {
 			return [
 				{
 					name: 'sch_create_net_flag',
+					annotations: ANN.WRITE_CREATE,
 					description: 'Create one or more Power/Ground/AnalogGround/ProtectGround net flags in the schematic. Pass individual parameters for a single flag, or use "batch" array for multiple flags in one call.',
 					inputShape: withDocumentParam({
 						identification: z
@@ -89,6 +92,7 @@ export function schWriteTools(ctx: ToolContext): ToolDef[] {
 
 				{
 					name: 'sch_create_net_port',
+					annotations: ANN.WRITE_CREATE,
 					description: 'Create one or more IN/OUT/BI directional net ports in the schematic. Pass individual parameters for a single port, or use "batch" array for multiple ports in one call.',
 					inputShape: withDocumentParam({
 						direction: z.enum(['IN', 'OUT', 'BI']).optional().describe('Port direction (for single creation)'),
@@ -117,6 +121,7 @@ export function schWriteTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'sch_delete_component',
+			annotations: ANN.DESTRUCTIVE,
 			description:
 				'Delete one or more schematic components by their primitive IDs. Irreversible via this API: there is no undo call. The whole document is snapshotted to the local backup repo first; the response includes the backup SHA for recovery.',
 			inputShape: withDocumentParam({
@@ -137,9 +142,11 @@ export function schWriteTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'sch_modify_component',
+			annotations: ANN.WRITE_MODIFY,
 			description: `Modify properties of a schematic part (position, rotation, designator, etc.).
 This tool is for componentType=part only. EasyEDA rejects PrimitiveComponent.modify() for net ports and net flags; recreate those with sch_delete_component plus sch_create_net_port/sch_create_net_flag instead.
-Before modifying, the daemon snapshots every placement/display field that EasyEDA otherwise rewrites when it is omitted. A designator-only change therefore cannot silently rotate or move the part.`,
+Before modifying, the daemon snapshots every placement/display field that EasyEDA otherwise rewrites when it is omitted. A designator-only change therefore cannot silently rotate or move the part.
+LIMITATION: the "document" parameter cannot move a component between schematic pages. Passing a different page's UUID switches the editor but the underlying call fails (undefined.getState_ComponentType); cross-page moves still require a manual UI Cut, switch page, Paste.`,
 			inputShape: withDocumentParam({
 				primitiveId: z.string().describe('The component primitive ID'),
 				x: z.number().optional().describe('New X coordinate'),
@@ -193,15 +200,18 @@ Before modifying, the daemon snapshots every placement/display field that EasyED
 
 		{
 			name: 'sch_swap_supplier_part',
+			annotations: ANN.DESTRUCTIVE,
 			description: `Bulk-swap supplier metadata on schematic components matching a filter.
+WARNING (field-confirmed): this swaps supplier METADATA only. The canvas symbol and its label stay those of the OLD part. Use this ONLY when the replacement is a true drop-in with identical schematic symbol and PCB footprint (e.g. same 100nF 0603 cap in a different reel). For any part with a different symbol, footprint, or pin count, delete the component and re-add it instead — otherwise the schematic and BOM will disagree with the canvas symbol/label.
 Uses the same bug-1 metadata guard as sch_modify_component: unspecified fields (otherProperty, uniqueId, position, symbol, etc.) are preserved via a snapshot-and-merge round trip, so a swap that only touches supplierId doesn't wipe the rest of the BOM row.
 USE THIS ONLY FOR EQUIVALENT PARTS — same value, different brand/part number. It rewrites supplier fields and deliberately does NOT touch Value, LCSC Part Name, Description or the symbol, so swapping to a part with different parameters (22Ω -> 0Ω, 10V -> 50V, 0402 -> 0805) produces a component whose BOM row and whose on-canvas value disagree, and no netlist or DRC check can detect that. A guard refuses such a swap; to genuinely change a part, delete the component and place the new one with sch_create_component, then restore its designator and uniqueId. Note the guard compares Value only — it cannot see a footprint change, so verify the package yourself.
+Non-dry-run swaps snapshot first: the active document (or, with allSchematicPages, the whole project) is committed to the local backup repo before any write, and the response includes the backup SHA. Note the multi-page walk is not atomic — if a page fails to open mid-walk the swap aborts with earlier pages already written; use the backup SHA to recover.
 Typical uses: rotate to a cheaper LCSC alt (match: {supplierId: "C25804"}, replace: {supplierId: "C17414", manufacturerId: "..."}), or bulk-tag a designator prefix (match: {designator: "R*"}, replace: {manufacturer: "YAGEO"}).
-match: filter fields with the same semantics as read-tool filter — exact string, ["a","b"] OR-array, or "prefix*" glob. Any component field is accepted (designator, supplierId, manufacturerId, manufacturer, ...).
+match: filter fields with the same semantics as read-tool filter — exact string, ["a","b"] OR-array, or "prefix*" glob. Any component field is accepted (designator, supplierId, manufacturerId, manufacturer, ...). Matching runs against RESOLVED values: fields stored as ={...} template expressions are resolved from the netlist before the filter applies, matching what sch_get_all_components shows. If the netlist cannot be fetched, matching falls back to raw stored values.
 replace: at least one of supplierId, manufacturerId, manufacturer, supplier.
-dryRun: if true, returns the matches with before/after but does NOT modify. Recommended for the first pass.
+dryRun: if true, returns the matches with before/after but does NOT modify (and takes no backup). Recommended for the first pass.
 allSchematicPages: walk every schematic page instead of only the active one; original page is restored.
-Returns { dryRun, swappedCount, swapped:[{primitiveId, designator, page, before, after}] }. Always re-run sch_export_bom afterward to confirm BOM integrity.`,
+Returns { dryRun, swappedCount, swapped:[{primitiveId, designator, page, before, after}], backup? }. Always re-run sch_export_bom afterward to confirm BOM integrity.`,
 			inputShape: withDocumentParam({
 				match: z
 					.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.array(z.string())]))
@@ -222,15 +232,51 @@ Returns { dryRun, swappedCount, swapped:[{primitiveId, designator, page, before,
 					.describe(
 						'Escape hatch for the different-Value guard. Off by default: if the replacement part has a different Value than a matched component, the whole swap is refused, because preserving otherProperty would leave the schematic displaying the old value while the BOM orders the new part. Set true only when you deliberately want supplier metadata rewritten while keeping the existing value text.',
 					),
+				refresh: z.boolean().optional().describe('If true, bypass the netlist cache when resolving ={...} templates for matching. Use after editing the schematic directly in the EasyEDA UI.'),
 			}),
 			handler: async (params) => {
-				const result = await ctx.sendToExtension('sch.component.swapSupplierPart', params);
-				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+				// Q2: this is a bulk mutation — snapshot before writing, like every
+				// other document-destructive tool. dryRun takes no backup.
+				let backup: BackupResult | undefined;
+				let backupScope: 'document' | 'project' | 'document-fallback' = 'document';
+				if (params.dryRun !== true) {
+					if (params.allSchematicPages === true) {
+						// Multi-page swaps can touch every schematic page; a single-
+						// document snapshot does not cover the blast radius, so back
+						// up the whole project. Fall back to the active document when
+						// the project uuid cannot be resolved (desktop-local project).
+						const projectUuid = await resolveProjectUuid(ctx, {
+							instance_id: params.instance_id,
+							document: params.document,
+						});
+						backupScope = projectUuid !== undefined ? 'project' : 'document-fallback';
+						backup = projectUuid !== undefined
+							? await backupProject(ctx, { instance_id: params.instance_id, projectUuid, toolName: 'sch_swap_supplier_part' })
+							: await backupDocument(ctx, { instance_id: params.instance_id, document: params.document, toolName: 'sch_swap_supplier_part' });
+					} else {
+						backup = await backupDocument(ctx, {
+							instance_id: params.instance_id,
+							document: params.document,
+							toolName: 'sch_swap_supplier_part',
+						});
+					}
+				}
+				const result = await ctx.sendToExtension('sch.component.swapSupplierPart', params) as Record<string, unknown>;
+				const payload: Record<string, unknown> = { ...result };
+				if (backup) {
+					payload.backup = backup;
+					payload.note = formatBackupSummary(backup);
+					if (backupScope === 'document-fallback') {
+						payload.note += ' CAUTION: the project uuid could not be resolved, so only the active document was snapshotted although every schematic page was walked; other pages have no pre-swap backup.';
+					}
+				}
+				return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }] };
 			},
 		},
 
 		{
 			name: 'sch_create_wire',
+			annotations: ANN.WRITE_CREATE,
 			description: 'Create a wire in the schematic defined by a series of coordinate points',
 			inputShape: withDocumentParam({
 				line: z
@@ -262,6 +308,7 @@ Returns { dryRun, swappedCount, swapped:[{primitiveId, designator, page, before,
 
 		{
 			name: 'sch_delete_wire',
+			annotations: ANN.DESTRUCTIVE,
 			description:
 				'Delete one or more wires by their primitive IDs. Irreversible via this API: there is no undo call. The whole document is snapshotted to the local backup repo first; the response includes the backup SHA for recovery.',
 			inputShape: withDocumentParam({
@@ -282,6 +329,7 @@ Returns { dryRun, swappedCount, swapped:[{primitiveId, designator, page, before,
 
 		{
 			name: 'sch_modify_wire',
+			annotations: ANN.WRITE_MODIFY,
 			description: 'Modify properties of an existing wire',
 			inputShape: withDocumentParam({
 				primitiveId: z.string().describe('The wire primitive ID'),
@@ -309,6 +357,7 @@ Returns { dryRun, swappedCount, swapped:[{primitiveId, designator, page, before,
 
 		{
 			name: 'sch_select_primitives',
+			annotations: ANN.NAV,
 			description: `Select and highlight primitives in the schematic editor by designators, pins, or nets.
 Selection is additive — each call adds to the current selection. There is currently no programmatic way to clear the selection; the user must click on empty space in the editor to deselect.
 Pin format: "U1_1" (designator_pinNumber). Components selects the whole component, pins highlights just the pin, nets highlights the entire wire/net.`,
@@ -342,6 +391,7 @@ Pin format: "U1_1" (designator_pinNumber). Components selects the whole componen
 
 		{
 			name: 'sch_set_netlist',
+			annotations: ANN.DESTRUCTIVE,
 			description: 'Update the schematic netlist',
 			inputShape: withDocumentParam({
 				type: z
@@ -358,6 +408,7 @@ Pin format: "U1_1" (designator_pinNumber). Components selects the whole componen
 
 		{
 			name: 'sch_save',
+			annotations: ANN.WRITE_MODIFY,
 			description: 'Save the current schematic document',
 			inputShape: withDocumentParam({}),
 			handler: async (params) => {
@@ -368,6 +419,7 @@ Pin format: "U1_1" (designator_pinNumber). Components selects the whole componen
 
 		{
 			name: 'sch_import_changes',
+			annotations: ANN.DESTRUCTIVE,
 			description: 'Import changes from PCB back into the schematic',
 			inputShape: withDocumentParam({}),
 			handler: async (params) => {
