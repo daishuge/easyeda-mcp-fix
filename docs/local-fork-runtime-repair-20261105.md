@@ -211,3 +211,19 @@ separate acceptance layer. This post-install documentation update changes no
 handler, package, installed profile or native asset. The reviewed1.5.18 package
 remains SHA256 `bb08c8a4d4eaf6057074ceaab0a9adc35c6dd0bc6cb2963b38736eaf8651ae1c`.
 HDAS schematic/PCB/source graph and hardware qualification remain outside it.
+
+## 2026-12-10 install notes (1.7.0 / 1.7.1, EasyEDA Pro 3.2.166)
+
+- Importing a newer `.eext` over the installed one works once per EasyEDA session.
+  A second import in the same session (1.7.0 -> 1.7.1) silently did nothing three
+  times: no toast, Extension Manager still showed 1.7.0, the bridge dropped and came
+  back as 1.7.0. After a full EasyEDA exit and restart the same file imported at once.
+  Rule: cold-restart EasyEDA before every import after the first one in a session.
+- Every successful import leaves the extension **disabled**, with a security notice.
+  Enable it (Installed -> details -> 已禁用), then check Configuration: 允许外部交互 on,
+  自动更新 off. Then compare `extension_runtime_info` buildTag with the package.
+- Upgrade order still holds: daemon first (`bridge_restart` loads the rebuilt dist),
+  then the `.eext`. A 1.7.x daemon accepted the 1.5.19 extension live.
+- `project_open` / `editor_open_document{projectUuid}` returned
+  "Failed to open EasyEDA project" for local projects (native `openProject` returns
+  false). Open local projects from the Start Page recent list instead.
