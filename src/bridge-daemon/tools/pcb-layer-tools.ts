@@ -10,6 +10,10 @@ const LAYER_HANDLERS: Record<string, string> = {
 	lock: 'pcb.layer.lock',
 	unlock: 'pcb.layer.unlock',
 	set_copper_count: 'pcb.layer.setCopperCount',
+	get_physical_current_name: 'pcb.layer.getCurrentPhysicalStackingConfigurationName',
+	get_physical_current: 'pcb.layer.getCurrentPhysicalStackingConfiguration',
+	get_physical_all: 'pcb.layer.getAllPhysicalStackingConfigurations',
+	overwrite_physical_current: 'pcb.layer.overwriteCurrentPhysicalStackingConfiguration',
 	modify: 'pcb.layer.modify',
 	add_custom: 'pcb.layer.addCustom',
 	remove: 'pcb.layer.remove',
@@ -27,6 +31,10 @@ export function pcbLayerTools(ctx: ToolContext): ToolDef[] {
 - lock: lock layer(s) (layer optional)
 - unlock: unlock layer(s) (layer optional)
 - set_copper_count: set copper layers (count: 2,4,6,...,32)
+- get_physical_current_name: get the active physical stack configuration name
+- get_physical_current: get the active physical stack configuration object
+- get_physical_all: get all saved physical stack configurations
+- overwrite_physical_current: overwrite the active PCB physical stack (physicalStackingConfiguration: object)
 - modify: modify layer properties (layer: string, property: {name?, type?, color?, transparency?})
 - add_custom: add a new custom layer
 - remove: remove a custom layer (layer: string)`,
@@ -34,7 +42,9 @@ export function pcbLayerTools(ctx: ToolContext): ToolDef[] {
 				action: z
 					.enum([
 						'get_all', 'select', 'set_visible', 'set_invisible',
-						'lock', 'unlock', 'set_copper_count', 'modify', 'add_custom', 'remove',
+						'lock', 'unlock', 'set_copper_count',
+						'get_physical_current_name', 'get_physical_current', 'get_physical_all',
+						'overwrite_physical_current', 'modify', 'add_custom', 'remove',
 					])
 					.describe('Action to perform'),
 				layer: z
@@ -50,6 +60,10 @@ export function pcbLayerTools(ctx: ToolContext): ToolDef[] {
 					.optional()
 					.describe('Show all other layers (for set_invisible)'),
 				count: z.number().optional().describe('Copper layer count (for set_copper_count)'),
+				physicalStackingConfiguration: z
+					.record(z.string(), z.unknown())
+					.optional()
+					.describe('Physical stack object (for overwrite_physical_current)'),
 				property: z
 					.object({
 						name: z.string().optional(),

@@ -55,6 +55,25 @@ export function editorTools(ctx: ToolContext): ToolDef[] {
 		},
 
 		{
+			name: 'editor_close_document',
+			description: 'WARNING: the public SDK directly discards unsaved document data. Close ONLY the exact observed tabId after saving intended edits or backing up a disposable probe. No automatic save, close-all, force or SDK discard override is supplied. Requires exact confirmTabId and acknowledgeDiscardUnsaved:true; that acknowledgement is a caller guard, not a native SDK option. Returns the native boolean unchanged. For library probe cleanup, save metadata/source first, close only its returned tab, then separately delete its exact confirmed asset UUID and verify absence.',
+			inputShape: withInstanceParam({
+				tabId: z.string().min(1).describe('Exact observed tab ID to close; do not infer from the active tab'),
+				confirmTabId: z.string().min(1).describe('Repeat tabId byte-for-byte'),
+				acknowledgeDiscardUnsaved: z.literal(true).describe('Required acknowledgement: native close directly loses any unsaved data'),
+			}),
+			handler: async (params) => {
+				if (typeof params.tabId !== 'string' || !params.tabId.trim() || typeof params.confirmTabId !== 'string' || !params.confirmTabId.trim()) {
+					throw new Error('tabId and confirmTabId must be explicit nonempty identifiers');
+				}
+				if (params.confirmTabId !== params.tabId) throw new Error('confirmTabId must exactly match tabId before closing');
+				if (params.acknowledgeDiscardUnsaved !== true) throw new Error('acknowledgeDiscardUnsaved must be true before closing');
+				const result = await ctx.sendToExtension('editor.closeDocument', params);
+				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+			},
+		},
+
+		{
 			name: 'editor_get_open_tabs',
 			description: 'Get all currently open tabs in the editor, with the active tab marked. Also returns the split screen structure.',
 			inputShape: withInstanceParam({}),

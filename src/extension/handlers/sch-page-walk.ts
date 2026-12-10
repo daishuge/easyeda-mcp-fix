@@ -37,7 +37,8 @@ export async function forEachSchematicPage(
 		for (const page of pages) {
 			const uuid = page?.uuid;
 			if (!uuid) continue;
-			await eda.dmt_EditorControl.openDocument(uuid);
+			const before: any = await eda.dmt_Schematic.getCurrentSchematicPageInfo();
+			if (before?.uuid !== uuid) await eda.dmt_EditorControl.openDocument(uuid);
 			const active: any = await eda.dmt_Schematic.getCurrentSchematicPageInfo();
 			if (active?.uuid !== uuid) {
 				throw new Error(
@@ -52,7 +53,8 @@ export async function forEachSchematicPage(
 		// error.
 		if (originalUuid) {
 			try {
-				await eda.dmt_EditorControl.openDocument(originalUuid);
+				const active: any = await eda.dmt_Schematic.getCurrentSchematicPageInfo();
+				if (active?.uuid !== originalUuid) await eda.dmt_EditorControl.openDocument(originalUuid);
 			} catch { /* leave the editor where it is rather than mask the throw */ }
 		}
 	}

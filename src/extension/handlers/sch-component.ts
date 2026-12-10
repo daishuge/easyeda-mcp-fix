@@ -3,14 +3,16 @@ import type { ParsedNetlist } from './sch-netlist-parse';
 import { preserveMetadataOnModify, BASE_METADATA_PRESERVE_FIELDS } from './preserve-metadata';
 import { forEachSchematicPage } from './sch-page-walk';
 import { matchesFilter, type MatchFilter } from './component-match';
+import { readComponentIdentity, readPinIdentity } from './sch-primitive-state';
 
 /**
  * Resolve ={...} template expressions in all string fields of a component
  * using resolved property values from the netlist.
  */
 function resolveComponentTemplates(comp: any, netlist: ParsedNetlist): void {
-	if (!comp?.uniqueId) return;
-	const entry = netlist[comp.uniqueId];
+	const { uniqueId } = readComponentIdentity(comp);
+	if (!uniqueId) return;
+	const entry = netlist[uniqueId];
 	if (!entry) return;
 	for (const key of Object.keys(comp)) {
 		if (typeof comp[key] === 'string' && comp[key].includes('={')) {
@@ -368,19 +370,14 @@ export const schComponentHandlers: Record<string, (params: Record<string, any>) 
 	},
 
 	'sch.component.getAll': async (params) => {
-		// Fetch netlist in parallel with component fetching so netlist retrieval
-		// (which can be slow — see bug 4) doesn't serialise the response time.
-		// skipNetlist bypasses it entirely: on large projects the whole-project
-		// netlist call can exceed the RPC timeout, so callers who only need
+		// Finish native netlist generation before a multi-page walk can change
+		// the active editor. skipNetlist bypasses it: on large projects the
+		// whole-project netlist call can exceed the RPC timeout, so callers who only need
 		// component geometry/metadata (e.g. a multi-page component count) can opt
 		// out and accept unresolved ={...} templates and pin-net names.
-		const netlistPromise: Promise<ParsedNetlist> | null = params.skipNetlist
+		const netlist: ParsedNetlist | null = params.skipNetlist
 			? null
-			: fetchParsedNetlist(params.refresh === true);
-		// Swallow a standalone rejection: if the page walk below throws before we
-		// await this, the parallel promise would otherwise surface as an
-		// unhandled rejection. The real await further down still sees the error.
-		netlistPromise?.catch(() => { /* handled at the await below */ });
+			: await fetchParsedNetlist(params.refresh === true);
 
 		let components: any[];
 		if (params.allSchematicPages) {
@@ -399,8 +396,7 @@ export const schComponentHandlers: Record<string, (params: Record<string, any>) 
 			components = (await eda.sch_PrimitiveComponent.getAll(params.componentType, false)) as any[];
 		}
 
-		if (netlistPromise) {
-			const netlist = await netlistPromise;
+		if (netlist) {
 			if (Array.isArray(components)) {
 				for (const comp of components) {
 					resolveComponentTemplates(comp, netlist);
@@ -417,15 +413,16 @@ export const schComponentHandlers: Record<string, (params: Record<string, any>) 
 		// Look up the component's uniqueId, then find its nets in the netlist
 		const rawComp: any = await eda.sch_PrimitiveComponent.get(params.primitiveId);
 		const comp = Array.isArray(rawComp) ? rawComp[0] : rawComp;
-		if (!comp?.uniqueId) return pins;
+		const { uniqueId } = readComponentIdentity(comp);
+		if (!uniqueId) return pins;
 
 		const netlist = await fetchParsedNetlist(params.refresh === true);
-		const netEntry = netlist[comp.uniqueId];
+		const netEntry = netlist[uniqueId];
 		if (!netEntry) return pins;
 
-		return pins.map((pin: any) => ({
-			...pin,
-			net: netEntry.pins[String(pin.pinNumber)] ?? '',
-		}));
+		return pins.map((pin: any) => {
+			const { pinNumber, pinName } = readPinIdentity(pin);
+			return { ...pin, pinNumber, pinName, net: pinNumber == null ? '' : netEntry.pins[pinNumber] ?? '' };
+		});
 	},
 };

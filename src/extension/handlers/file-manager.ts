@@ -20,6 +20,86 @@ function base64ToFile(base64: string, fileName: string, mimeType = 'application/
 }
 
 export const fileManagerHandlers: Record<string, (params: Record<string, any>) => Promise<any>> = {
+	'pcb.createDocument': async (params) => {
+		const pcbUuid = await eda.dmt_Pcb.createPcb(params.boardName);
+		if (!pcbUuid) {
+			throw new Error('Failed to create EasyEDA PCB document');
+		}
+		if (params.pcbName) {
+			const renamed = await eda.dmt_Pcb.modifyPcbName(pcbUuid, params.pcbName);
+			if (!renamed) {
+				throw new Error(`Created PCB ${pcbUuid}, but failed to rename it to ${params.pcbName}`);
+			}
+		}
+		const info = await eda.dmt_Pcb.getPcbInfo(pcbUuid);
+		return { pcbUuid, info };
+	},
+
+	'pcb.deleteDocument': async (params) => {
+		const deleted = await eda.dmt_Pcb.deletePcb(params.pcbUuid);
+		if (!deleted) {
+			throw new Error(`Failed to delete EasyEDA PCB document ${params.pcbUuid}`);
+		}
+		return { deleted, pcbUuid: params.pcbUuid };
+	},
+
+	'schematic.deleteDocument': async (params) => {
+		if (params.schematicUuid !== params.confirmSchematicUuid) {
+			throw new Error('Schematic deletion confirmation must exactly match schematicUuid');
+		}
+		const deleted = await eda.dmt_Schematic.deleteSchematic(params.schematicUuid);
+		if (!deleted) {
+			throw new Error(`Failed to delete EasyEDA schematic document ${params.schematicUuid}`);
+		}
+		return { deleted, schematicUuid: params.schematicUuid };
+	},
+
+	'project.deleteDetachedSchematic': async (params) => {
+		if (params.schematicUuid !== params.confirmSchematicUuid) {
+			throw new Error('Detached schematic deletion confirmation must exactly match schematicUuid');
+		}
+		const pageUuids = Array.isArray(params.pageUuids) ? params.pageUuids : [];
+		const confirmPageUuids = Array.isArray(params.confirmPageUuids) ? params.confirmPageUuids : [];
+		if (JSON.stringify(pageUuids) !== JSON.stringify(confirmPageUuids)) {
+			throw new Error('Detached schematic page confirmations must exactly match pageUuids in the same order');
+		}
+		const deletedPageUuids: string[] = [];
+		for (const pageUuid of pageUuids) {
+			const pageDeleted = await eda.dmt_Schematic.deleteSchematicPage(pageUuid);
+			if (!pageDeleted) {
+				throw new Error(`Failed to delete EasyEDA schematic page ${pageUuid}`);
+			}
+			deletedPageUuids.push(pageUuid);
+		}
+		const deleted = await eda.dmt_Schematic.deleteSchematic(params.schematicUuid);
+		if (!deleted) {
+			throw new Error(`Deleted ${deletedPageUuids.length} page(s), but failed to delete detached schematic ${params.schematicUuid}`);
+		}
+		return { deleted, schematicUuid: params.schematicUuid, deletedPageUuids };
+	},
+
+	'project.deleteDetachedPcb': async (params) => {
+		if (params.pcbUuid !== params.confirmPcbUuid) {
+			throw new Error('Detached PCB deletion confirmation must exactly match pcbUuid');
+		}
+		const deleted = await eda.dmt_Pcb.deletePcb(params.pcbUuid);
+		if (!deleted) {
+			throw new Error(`Failed to delete detached EasyEDA PCB document ${params.pcbUuid}`);
+		}
+		return { deleted, pcbUuid: params.pcbUuid };
+	},
+
+	'project.deleteBoard': async (params) => {
+		if (params.boardName !== params.confirmBoardName) {
+			throw new Error('Board deletion confirmation must exactly match boardName');
+		}
+		const deleted = await eda.dmt_Board.deleteBoard(params.boardName);
+		if (!deleted) {
+			throw new Error(`Failed to delete EasyEDA board ${params.boardName}`);
+		}
+		return { deleted, boardName: params.boardName };
+	},
+
 	'project.create': async (params) => {
 		const projectUuid = await eda.dmt_Project.createProject(
 			params.projectFriendlyName,

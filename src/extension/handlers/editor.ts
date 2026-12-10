@@ -117,4 +117,14 @@ export const editorHandlers: Record<string, (params: Record<string, any>) => Pro
 
 		return { tabs, splitScreenTree: tree };
 	},
+
+	'editor.closeDocument': async (params) => {
+		if (typeof params.tabId !== 'string' || !params.tabId.trim() || typeof params.confirmTabId !== 'string' || !params.confirmTabId.trim()) {
+			throw new Error('tabId and confirmTabId must be explicit nonempty identifiers');
+		}
+		if (params.confirmTabId !== params.tabId) throw new Error('confirmTabId must exactly match tabId before closing');
+		if (params.acknowledgeDiscardUnsaved !== true) throw new Error('acknowledgeDiscardUnsaved must be true before closing');
+		// The acknowledgement is only a caller guard. Native SDK receives one exact ID.
+		return eda.dmt_EditorControl.closeDocument(params.tabId);
+	},
 };

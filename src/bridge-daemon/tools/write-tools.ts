@@ -5,6 +5,85 @@ import { backupDocument, formatBackupSummary } from '../backup';
 
 const layerParam = (description: string) => z.union([z.string(), z.number()]).describe(description);
 
+// The installed native backend uses RECT slot4 as corner percentage (0..100),
+// despite the SDK type comment calling it a radius. Radius = min(w,h)/2 * p/100.
+// Complex/special pads are deliberately outside this tool.
+const padDimension = z.number().positive();
+const nativePadShape = z.union([
+	z.tuple([z.literal('ELLIPSE'), padDimension, padDimension]),
+	z.tuple([z.literal('OVAL'), padDimension, padDimension]),
+	z.tuple([z.literal('RECT'), padDimension, padDimension, z.number().min(0).max(100)]),
+	z.tuple([z.literal('NGON'), padDimension, z.number().int().min(3)]),
+]);
+const nativePadHole = z.union([
+	z.tuple([z.literal('ROUND'), padDimension]),
+	z.tuple([z.literal('SLOT'), padDimension, padDimension])
+		.refine(([, diameter, length]) => length >= diameter,
+			'Slot length must be at least its diameter.'),
+]);
+
+// The installed PCB polygon decoder handles these native commands. A raw `C`
+// cubic token is deliberately excluded: unlike the SDK type documentation, the
+// installed polyline decoder has no advancing branch for a mid-path C token.
+const nativePolylineSource = z.array(z.union([
+	z.number(), z.enum(['L', 'ARC', 'CARC', 'R', 'CIRCLE']),
+])).min(4).superRefine((source, ctx) => {
+	const fail = (message: string, index = 0) => {
+		ctx.addIssue({ code: 'custom', message, path: [index] });
+	};
+	if (source[0] === 'R' || source[0] === 'CIRCLE') {
+		const rectangle = source[0] === 'R';
+		if (source.length !== (rectangle ? 7 : 4) || source.slice(1).some((value) => typeof value !== 'number')) {
+			fail(rectangle ? 'Rectangle source must be [R, x, y, width, height, rotation, round].'
+				: 'Circle source must be [CIRCLE, x, y, radius].');
+		} else if (rectangle) {
+			if ((source[3] as number) <= 0 || (source[4] as number) <= 0 || (source[6] as number) < 0) {
+				fail('Rectangle width/height must be positive and round must be non-negative.');
+			}
+		} else if ((source[3] as number) <= 0) {
+			fail('Circle radius must be positive.');
+		}
+		return;
+	}
+	if (typeof source[0] !== 'number' || typeof source[1] !== 'number') {
+		fail('Path source must start with x, y, followed by L, ARC or CARC.');
+		return;
+	}
+	let x = source[0], y = source[1], cursor = 2, hasLength = false;
+	while (cursor < source.length) {
+		const commandIndex = cursor, command = source[cursor++];
+		if (command !== 'L' && command !== 'ARC' && command !== 'CARC') {
+			fail('A path segment must begin with L, ARC or CARC.', commandIndex);
+			return;
+		}
+		const firstArgument = cursor;
+		while (cursor < source.length && typeof source[cursor] === 'number') cursor++;
+		const args = source.slice(firstArgument, cursor) as number[];
+		if (command === 'L') {
+			if (args.length < 2 || args.length % 2 !== 0) {
+				fail('L requires one or more complete x, y coordinate pairs.', commandIndex);
+				return;
+			}
+			for (let index = 0; index < args.length; index += 2) {
+				hasLength ||= x !== args[index] || y !== args[index + 1];
+				x = args[index]; y = args[index + 1];
+			}
+		} else {
+			if (args.length !== 3) {
+				fail('ARC/CARC requires exactly angleDegrees, endX, endY; use a new command for the next segment.', commandIndex);
+				return;
+			}
+			const [angle, endX, endY] = args;
+			if (angle === 0 || Math.abs(angle) >= 360 || (x === endX && y === endY)) {
+				fail('ARC/CARC needs distinct endpoints and a non-zero angle with absolute value below 360 degrees.', commandIndex);
+				return;
+			}
+			hasLength = true; x = endX; y = endY;
+		}
+	}
+	if (!hasLength) fail('Path source must contain a non-zero length segment.');
+});
+
 const LAYER_DESC =
 	'Layer name (e.g. "TopLayer", "BottomLayer", "Inner1".."Inner30", "Multi") or numeric EPCB_LayerId (1=Top, 2=Bottom, 12=Multi). Names are converted to the numeric id EasyEDA requires.';
 
@@ -54,14 +133,14 @@ export function writeTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'pcb_create_polyline_track',
-			description: `Create a multi-segment polyline track defined by a series of points. ${PCB_COORD_NOTE}`,
+			description: `Create a polyline from point objects or a native polygon source. Native paths use [startX,startY,"L",endX,endY,...] or [startX,startY,"ARC",angleDegrees,endX,endY]; L/ARC/CARC may be mixed. R and CIRCLE shapes are also supported. Cubic C is not supported by the installed polyline decoder. On non-copper layers, use an ARC inside this registered polyline for persistent graphical/board-outline arcs. ${PCB_COORD_NOTE}`,
 			inputShape: withDocumentParam({
 				net: z.string().describe('Net name for the track'),
 				layer: layerParam(LAYER_DESC),
-				polygon: z
-					.array(z.object({ x: z.number(), y: z.number() }))
-					.min(2)
-					.describe('Array of points [{x, y}, ...] defining the polyline path'),
+				polygon: z.union([
+					z.array(z.object({ x: z.number(), y: z.number() })).min(2),
+					nativePolylineSource,
+				]).describe('Point objects [{x,y},...] OR native source [x,y,"ARC",angleDegrees,endX,endY] / [x,y,"L",x2,y2,...]. Native commands: L, ARC, CARC, R, CIRCLE. Coordinates/lengths in mil; arc angles in degrees.'),
 				lineWidth: z.number().optional().describe('Track width'),
 			}),
 			handler: async (params) => {
@@ -109,14 +188,24 @@ export function writeTools(ctx: ToolContext): ToolDef[] {
 
 		{
 			name: 'pcb_create_pad',
-			description: `Create a standalone pad on the PCB. ${PCB_COORD_NOTE}`,
+			description: `Create a standalone pad in a PCB or footprint editor using the public pad SDK. An explicit pad shape is required. Save and reopen the actual asset to verify persistence; a tool response alone is not proof. ${PCB_COORD_NOTE}`,
 			inputShape: withDocumentParam({
 				layer: layerParam(LAYER_DESC),
 				padNumber: z.string().describe('Pad number/name'),
 				x: z.number().describe('X coordinate'),
 				y: z.number().describe('Y coordinate'),
 				rotation: z.number().optional().describe('Rotation angle in degrees'),
+				pad: nativePadShape.describe('Native shape: [ELLIPSE|OVAL, widthMil, heightMil], [RECT, widthMil, heightMil, cornerPercent0to100] (physical radius=min(width,height)/2*percent/100), or [NGON, diameterMil, integerSides>=3]. RECT slot4 is a percentage in the installed backend, not a mil radius.'),
 				net: z.string().optional().describe('Net name'),
+				hole: nativePadHole.nullable().optional().describe('Native drill in mil: null for no hole (default), [ROUND, diameter], or [SLOT, diameter, totalLength]. A Multi-layer pad requires a hole.'),
+				metallization: z.boolean().optional().describe('Public SDK hole-wall metallization flag; forwarded exactly, including false. Inspect the actual native pad after creation.'),
+				padType: z.union([z.literal(0), z.literal(1), z.literal(2)]).optional().describe('Public SDK pad type: 0 NORMAL, 1 TEST, 2 MARK_POINT.'),
+				solderMaskAndPasteMaskExpansion: z.object({
+					topSolderMask: z.number().finite().optional(),
+					bottomSolderMask: z.number().finite().optional(),
+					topPasteMask: z.number().finite().optional(),
+					bottomPasteMask: z.number().finite().optional(),
+				}).strict().optional().describe('Public SDK solder/paste mask expansions in mil. Omitted values follow native rules. Negative numeric paste shrink is forwarded exactly; verify the reopened asset and fabrication apertures.'),
 			}),
 			handler: async (params) => {
 				const result = await ctx.sendToExtension('pcb.create.pad', params);

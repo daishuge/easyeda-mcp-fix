@@ -11,6 +11,8 @@ import * as assert from 'node:assert/strict';
 import { ToolRegistry } from '../src/bridge-daemon/registry';
 import type { ToolContext } from '../src/bridge-daemon/types';
 import { schComponentHandlers } from '../src/extension/handlers/sch-component';
+import { fileManagerHandlers } from '../src/extension/handlers/file-manager';
+import { libraryHandlers } from '../src/extension/handlers/library';
 import { disconnectFromAllMcpServers } from '../src/extension/ws-client';
 
 function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
@@ -37,6 +39,66 @@ test('tool registry converts an undefined extension result into valid MCP text',
 	assert.equal(block.text, 'null');
 });
 
+test('library creation tools forward symbol and device definitions', async () => {
+	const calls: Array<{ method: string; params: Record<string, any> }> = [];
+	const registry = new ToolRegistry(makeContext({
+		sendToExtension: async (method, params) => {
+			calls.push({ method, params: (params ?? {}) as Record<string, any> });
+			return method === 'lib.symbol.create' ? 'symbol-new' : 'device-new';
+		},
+	}));
+
+	await registry.dispatch('lib_symbol_create', {
+		libraryUuid: 'project',
+		symbolName: 'RGB_CORRECTED',
+	});
+	await registry.dispatch('lib_device_create', {
+		libraryUuid: 'project',
+		deviceName: 'RGB_CORRECTED',
+		association: {
+			symbol: { uuid: 'symbol-new', libraryUuid: 'project' },
+			footprint: { uuid: 'fp-system', libraryUuid: 'system' },
+		},
+		property: { designator: 'LED?', addIntoBom: true, addIntoPcb: true },
+	});
+
+	assert.deepEqual(calls.map((call) => call.method), ['lib.symbol.create', 'lib.device.create']);
+	assert.equal(calls[0].params.symbolType, undefined);
+	assert.equal(calls[1].params.association.symbol.uuid, 'symbol-new');
+});
+
+test('library handlers call the EasyEDA create APIs with stable argument order', async () => {
+	const originalEda = (globalThis as any).eda;
+	const symbolCalls: any[][] = [];
+	const deviceCalls: any[][] = [];
+	try {
+		(globalThis as any).eda = {
+			lib_Symbol: { create: async (...args: any[]) => { symbolCalls.push(args); return 'symbol-new'; } },
+			lib_Device: { create: async (...args: any[]) => { deviceCalls.push(args); return 'device-new'; } },
+		};
+		assert.equal(await libraryHandlers['lib.symbol.create']({
+			libraryUuid: 'project',
+			symbolName: 'RGB_CORRECTED',
+		}), 'symbol-new');
+		assert.equal(await libraryHandlers['lib.device.create']({
+			libraryUuid: 'project',
+			deviceName: 'RGB_CORRECTED',
+			association: { symbol: { uuid: 'symbol-new', libraryUuid: 'project' } },
+		}), 'device-new');
+		assert.deepEqual(symbolCalls[0], ['project', 'RGB_CORRECTED', undefined, 2, undefined]);
+		assert.deepEqual(deviceCalls[0], [
+			'project',
+			'RGB_CORRECTED',
+			undefined,
+			{ symbol: { uuid: 'symbol-new', libraryUuid: 'project' } },
+			undefined,
+			undefined,
+		]);
+	} finally {
+		(globalThis as any).eda = originalEda;
+	}
+});
+
 test('server_info exposes the installed extension version', async () => {
 	const registry = new ToolRegistry(makeContext({
 		getConnectedInstances: () => [{
@@ -56,6 +118,196 @@ test('bridge_restart description says it cannot reload the installed eext', () =
 	const descriptor = registry.listDescriptors().find((item) => item.name === 'bridge_restart');
 	assert.ok(descriptor);
 	assert.match(descriptor.description, /does not reload the installed \.eext/i);
+});
+
+test('project_delete_board requires an exact repeated board name before dispatch', async () => {
+	const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+	const registry = new ToolRegistry(makeContext({
+		sendToExtension: async (method, params) => {
+			calls.push({ method, params: params as Record<string, unknown> });
+			return { deleted: true };
+		},
+	}));
+
+	await assert.rejects(
+		() => registry.dispatch('project_delete_board', {
+			boardName: 'Board1_1',
+			confirmBoardName: 'Board1',
+		}),
+		/exactly match/i,
+	);
+	assert.equal(calls.length, 0);
+
+	await registry.dispatch('project_delete_board', {
+		boardName: 'Board1_1',
+		confirmBoardName: 'Board1_1',
+	});
+	assert.equal(calls.length, 1);
+	assert.equal(calls[0].method, 'project.deleteBoard');
+});
+
+test('project.deleteBoard extension handler repeats the confirmation guard', async () => {
+	const originalEda = (globalThis as any).eda;
+	let deletedName: string | undefined;
+	try {
+		(globalThis as any).eda = {
+			dmt_Board: {
+				deleteBoard: async (name: string) => {
+					deletedName = name;
+					return true;
+				},
+			},
+		};
+		await assert.rejects(
+			() => fileManagerHandlers['project.deleteBoard']({
+				boardName: 'Board1_1',
+				confirmBoardName: 'Board1',
+			}),
+			/exactly match/i,
+		);
+		assert.equal(deletedName, undefined);
+		const result = await fileManagerHandlers['project.deleteBoard']({
+			boardName: 'Board1_1',
+			confirmBoardName: 'Board1_1',
+		});
+		assert.equal(deletedName, 'Board1_1');
+		assert.deepEqual(result, { deleted: true, boardName: 'Board1_1' });
+	} finally {
+		(globalThis as any).eda = originalEda;
+	}
+});
+
+test('schematic_delete_document requires an exact repeated UUID before dispatch', async () => {
+	const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+	const registry = new ToolRegistry(makeContext({
+		sendToExtension: async (method, params) => {
+			calls.push({ method, params: params as Record<string, unknown> });
+			return { deleted: true };
+		},
+	}));
+
+	await assert.rejects(
+		() => registry.dispatch('schematic_delete_document', {
+			schematicUuid: 'duplicate-schematic',
+			confirmSchematicUuid: 'original-schematic',
+		}),
+		/exactly match/i,
+	);
+	assert.equal(calls.length, 0);
+
+	await registry.dispatch('schematic_delete_document', {
+		schematicUuid: 'duplicate-schematic',
+		confirmSchematicUuid: 'duplicate-schematic',
+	});
+	assert.equal(calls.length, 1);
+	assert.equal(calls[0].method, 'schematic.deleteDocument');
+});
+
+test('schematic.deleteDocument extension handler repeats the confirmation guard', async () => {
+	const originalEda = (globalThis as any).eda;
+	let deletedUuid: string | undefined;
+	try {
+		(globalThis as any).eda = {
+			dmt_Schematic: {
+				deleteSchematic: async (uuid: string) => {
+					deletedUuid = uuid;
+					return true;
+				},
+			},
+		};
+		await assert.rejects(
+			() => fileManagerHandlers['schematic.deleteDocument']({
+				schematicUuid: 'duplicate-schematic',
+				confirmSchematicUuid: 'original-schematic',
+			}),
+			/exactly match/i,
+		);
+		assert.equal(deletedUuid, undefined);
+		const result = await fileManagerHandlers['schematic.deleteDocument']({
+			schematicUuid: 'duplicate-schematic',
+			confirmSchematicUuid: 'duplicate-schematic',
+		});
+		assert.equal(deletedUuid, 'duplicate-schematic');
+		assert.deepEqual(result, { deleted: true, schematicUuid: 'duplicate-schematic' });
+	} finally {
+		(globalThis as any).eda = originalEda;
+	}
+});
+
+test('detached document cleanup validates every destructive confirmation', async () => {
+	const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+	const registry = new ToolRegistry(makeContext({
+		sendToExtension: async (method, params) => {
+			calls.push({ method, params: params as Record<string, unknown> });
+			return { deleted: true };
+		},
+	}));
+
+	await assert.rejects(
+		() => registry.dispatch('project_delete_detached_schematic', {
+			schematicUuid: 'sch-copy',
+			confirmSchematicUuid: 'sch-copy',
+			pageUuids: ['page-copy'],
+			confirmPageUuids: ['page-original'],
+		}),
+		/exactly match/i,
+	);
+	await assert.rejects(
+		() => registry.dispatch('project_delete_detached_pcb', {
+			pcbUuid: 'pcb-copy',
+			confirmPcbUuid: 'pcb-original',
+		}),
+		/exactly match/i,
+	);
+	assert.equal(calls.length, 0);
+
+	await registry.dispatch('project_delete_detached_schematic', {
+		schematicUuid: 'sch-copy',
+		confirmSchematicUuid: 'sch-copy',
+		pageUuids: ['page-copy'],
+		confirmPageUuids: ['page-copy'],
+	});
+	await registry.dispatch('project_delete_detached_pcb', {
+		pcbUuid: 'pcb-copy',
+		confirmPcbUuid: 'pcb-copy',
+	});
+	assert.deepEqual(calls.map((call) => call.method), [
+		'project.deleteDetachedSchematic',
+		'project.deleteDetachedPcb',
+	]);
+});
+
+test('detached schematic handler deletes confirmed pages before the schematic', async () => {
+	const originalEda = (globalThis as any).eda;
+	const calls: string[] = [];
+	try {
+		(globalThis as any).eda = {
+			dmt_Schematic: {
+				deleteSchematicPage: async (uuid: string) => {
+					calls.push(`page:${uuid}`);
+					return true;
+				},
+				deleteSchematic: async (uuid: string) => {
+					calls.push(`schematic:${uuid}`);
+					return true;
+				},
+			},
+		};
+		const result = await fileManagerHandlers['project.deleteDetachedSchematic']({
+			schematicUuid: 'sch-copy',
+			confirmSchematicUuid: 'sch-copy',
+			pageUuids: ['page-copy'],
+			confirmPageUuids: ['page-copy'],
+		});
+		assert.deepEqual(calls, ['page:page-copy', 'schematic:sch-copy']);
+		assert.deepEqual(result, {
+			deleted: true,
+			schematicUuid: 'sch-copy',
+			deletedPageUuids: ['page-copy'],
+		});
+	} finally {
+		(globalThis as any).eda = originalEda;
+	}
 });
 
 test('net flag creation uses the EasyEDA default device when no override is supplied', async () => {

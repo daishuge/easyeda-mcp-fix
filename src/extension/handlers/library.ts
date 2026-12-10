@@ -1,3 +1,5 @@
+import { confirmedFootprintDeletion } from '../../lib/footprint-delete-guard';
+
 export const libraryHandlers: Record<string, (params: Record<string, any>) => Promise<any>> = {
 	'lib.device.search': async (params) => {
 		return eda.lib_Device.search(
@@ -16,6 +18,17 @@ export const libraryHandlers: Record<string, (params: Record<string, any>) => Pr
 
 	'lib.device.getByLcscIds': async (params) => {
 		return eda.lib_Device.getByLcscIds(params.lcscIds, params.libraryUuid);
+	},
+
+	'lib.device.create': async (params) => {
+		return eda.lib_Device.create(
+			params.libraryUuid,
+			params.deviceName,
+			params.classification,
+			params.association,
+			params.description,
+			params.property,
+		);
 	},
 
 	'lib.device.copy': async (params) => {
@@ -48,6 +61,16 @@ export const libraryHandlers: Record<string, (params: Record<string, any>) => Pr
 		return eda.lib_Symbol.get(params.symbolUuid, params.libraryUuid);
 	},
 
+	'lib.symbol.create': async (params) => {
+		return eda.lib_Symbol.create(
+			params.libraryUuid,
+			params.symbolName,
+			params.classification,
+			params.symbolType ?? 2,
+			params.description,
+		);
+	},
+
 	'lib.symbol.copy': async (params) => {
 		return eda.lib_Symbol.copy(
 			params.symbolUuid,
@@ -69,6 +92,40 @@ export const libraryHandlers: Record<string, (params: Record<string, any>) => Pr
 	'lib.symbol.updateDocumentSource': async (params) => {
 		return eda.lib_Symbol.updateDocumentSource(
 			params.symbolUuid,
+			params.libraryUuid,
+			params.documentSource,
+		);
+	},
+
+	'lib.footprint.create': async (params) => {
+		return eda.lib_Footprint.create(
+			params.libraryUuid,
+			params.footprintName,
+			params.classification,
+			params.description,
+		);
+	},
+
+	'lib.footprint.get': async (params) => {
+		return eda.lib_Footprint.get(params.footprintUuid, params.libraryUuid);
+	},
+
+	'lib.footprint.delete': async (params) => {
+		const [footprintUuid, libraryUuid] = confirmedFootprintDeletion(params);
+		return eda.lib_Footprint.delete(footprintUuid, libraryUuid);
+	},
+
+	'lib.footprint.openInEditor': async (params) => {
+		return eda.lib_Footprint.openInEditor(
+			params.footprintUuid,
+			params.libraryUuid,
+			params.splitScreenId,
+		);
+	},
+
+	'lib.footprint.updateDocumentSource': async (params) => {
+		return eda.lib_Footprint.updateDocumentSource(
+			params.footprintUuid,
 			params.libraryUuid,
 			params.documentSource,
 		);

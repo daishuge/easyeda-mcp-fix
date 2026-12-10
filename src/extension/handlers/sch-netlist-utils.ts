@@ -1,5 +1,6 @@
 import { bridgeLog, describeError } from '../diag';
 import { parseRawNetlist, type ParsedNetlist } from './sch-netlist-parse';
+import { readPinIdentity } from './sch-primitive-state';
 
 // EDA Pro's getNetlist() recomputes the whole-project netlist and can take tens
 // of seconds on large boards (see bug 4). The result only changes when the
@@ -121,9 +122,9 @@ export async function fetchPinNames(primitiveId: string): Promise<Record<string,
 	const result: Record<string, string> = {};
 	if (Array.isArray(pins)) {
 		for (const pin of pins) {
-			const p = pin as any;
-			if (p.pinNumber != null) {
-				result[String(p.pinNumber)] = p.pinName || '';
+			const { pinNumber, pinName } = readPinIdentity(pin);
+			if (pinNumber != null) {
+				result[pinNumber] = pinName;
 			}
 		}
 	}

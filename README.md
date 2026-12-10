@@ -1,4 +1,8 @@
-# easyeda-mcp-fix
+# Cameron EasyEDA MCP
+
+Maintained local extension fork: UUID `c875c7010e3047cab0e33fcf3fa6451f`, version
+1.5.19. This distinct identity isolates normal installation from malformed
+storage left under the historical upstream UUID; it does not edit or repair that database.
 
 Bug-fix fork of the EasyEDA Pro MCP bridge. Resolves silent BOM wipes, dead
 copper to SMD pads, five-minute netlist hangs, stale library overrides and
@@ -43,7 +47,7 @@ fixes were verified in EasyEDA Pro 3.2.166 against vibe-micro P1.
 | 7 | `sch_create_net_flag` / `sch_create_net_port` fails before placement with `获取器件详情失败`. | The extension pushed hard-coded library UUIDs on every call; those UUIDs had gone stale. | Use EasyEDA's current default device when no override is requested. An explicit stale override now degrades to the default and returns a warning instead of aborting placement. |
 | 8 | A newly created schematic component looks normal but is absent from connectivity, DRC and BOM. | EasyEDA may return it with an empty `uniqueId`, which the netlist engine silently ignores. | Allocate the next document-local `ggeN` ID immediately after creation through the metadata-preserving modify path. |
 | 9 | Optional library lookups that find nothing fail MCP response validation instead of returning “not found”. | `JSON.stringify(undefined)` produces `undefined`, leaving a text content block without its required `text` field. | The extension transmits an explicit `null`; the daemon also normalises every handler result at the MCP boundary as defence in depth. |
-| 10 | Source changes appear rebuilt, but EasyEDA keeps executing an old extension bundle. | Restarting the bridge daemon reloads only daemon code; the installed `.eext` is stored separately in EasyEDA's IndexedDB. Same-version imports are ignored. | The extension reports its UUID/version in `server_info`; `bridge_restart` explicitly states that it cannot reload `.eext`; extension changes require a version bump, install and live-version readback. |
+| 10 | Source changes appear rebuilt, but EasyEDA keeps executing an old extension bundle. | Restarting the bridge daemon reloads only daemon code; the installed `.eext` is stored separately in EasyEDA's IndexedDB. An index version alone does not prove the executing entry bytes. | `extension_runtime_info` reads embedded UUID/version/buildTag and the actual handler registry from the executing extension; compare against the package receipt after normal installation and cold restart. |
 | 11 | Importing an extension update can abort with browser `InvalidAccessError` for close code `0`. | EasyEDA 3.2.166 forwards an omitted close code as numeric zero, which the browser WebSocket API rejects. | Every extension shutdown/reconnect path now sends normal close code `1000` and a non-empty reason. |
 | 12 | Bridge tests fail whenever the real daemon is running on Windows. | Tests set a temporary state directory, but the Windows transport still used the single production named pipe. | `EDA_BRIDGE_SOCKET_PATH` allows a unique per-test pipe; POSIX-only socket-file inode tests are skipped on Windows. |
 | 13 | Changing only a schematic part's designator can silently change its rotation (observed `270 → 90`); `sch_modify_component` misleadingly accepts net ports and then fails inside the SDK. | `PrimitiveComponent.modify()` reserializes omitted placement fields, while EasyEDA only permits this modify API for `componentType=part`. | Snapshot and merge placement/display fields in both daemon and extension. The daemon guard protects live sessions during `.eext` version skew. Net ports/flags now fail early with a delete-and-recreate recovery path. |
@@ -51,6 +55,7 @@ fixes were verified in EasyEDA Pro 3.2.166 against vibe-micro P1.
 | 15 | `sch_modify_wire` reports success and its wrapper readback looks changed, but save/reopen restores the old path. | The SDK wrapper flattened child `LINE` records into `line`, while `modify()` failed to persist split/grown/shrunk runtime children. | Rewrite the owning runtime `WIRE`/`LINE` source transactionally, preserve style and blank `NET` metadata, verify geometry/NET/style from immediate source readback, and restore the exact preimage if verification fails. |
 | 16 | Source-level `POUR` records load and save, but their copper fill can remain stale or empty, so connectivity and DRC disagree with the declared plane. | EasyEDA stores the editable pour boundary and the generated `POURED` fill as separate runtime primitives; loading source does not force a native rebuild. | `pcb_rebuild_pours` finds the target document's pours, calls the native rebuild path, and reports requested/rebuilt/empty/failed counts. The vibe-micro T11 acceptance rebuilt four of four pours with zero empty or failed fills. |
 | 17 | The Windows bridge daemon disappears roughly five seconds after a client connects, or a second launch silently replaces the production named pipe. | Windows named pipes do not have stable POSIX inode semantics, and binding a new pipe name does not provide the Unix-domain-socket singleton guarantee. | Skip inode monitoring for named pipes and use a PID/liveness singleton gate before binding on Windows. The full bridge suite now passes with the production daemon running: 140 tests, 138 pass, 0 fail, two POSIX-only skips. |
+| 18 | Extension Manager shows 1.5.16 while the runtime still reports 1.5.13 and lacks new handlers. | Measured historical package/file rows lacked the `uuid` index field. Native uninstall queries that field and misses the orphan rows; native import writes the new version index before `add` encounters the old package key. | Use a clearly identified local fork UUID through the normal installer, keep the historical extension inactive, and verify executing identity/build/capabilities. No private database writer or broad cache purge is used. |
 
 The original six were live-verified on Splitflap Controller Board 3: DRC returns zero,
 connectivity queries return real nets in under a second, and the numeric
@@ -91,29 +96,64 @@ and the extension's external interaction permission must be enabled).
 git clone https://github.com/sheares/easyeda-mcp-fix.git
 cd easyeda-mcp-fix
 npm install
-npm test              # 140 tests (two POSIX-only skips on Windows)
-npm run build         # produces build/dist/easyeda-agent-mcp-server_vN.N.N.eext
+npm test              # serial by default; see the focused memory-limited command below
+npm run build         # produces build/dist/cameron-easyeda-mcp_v1.5.19.eext
 ```
 
 Then in EasyEDA Pro:
 
-1. **Settings → Extensions → Install** the built `.eext` from
-   `build/dist/`.
-2. The extension auto-connects on startup. Confirm `server_info` reports the
-   expected `extensionVersion`; do not infer installation from a successful build.
-3. **Allow interactive with external** is optional in the default Origin-trust
-   mode and mandatory only for `EDA_WS_AUTH=require`. Header-menu rendering is
-   not required for auto-connect on LCEDA 3.x.
+1. Disable or uninstall the historical `EasyEDA Agent` UUID
+   `0d3d35b927d9451ba42c527576079161` through the normal Extension Manager.
+   Do not edit IndexedDB or installed application files.
+2. Open **Advanced → Extension Manager → Import**, select the reviewed local
+   `.eext` from `build/dist/`, and confirm **Cameron EasyEDA MCP** has the exact
+   new UUID/version above. Keep only the intended local fork active.
+3. Enable **Allow interactive with external** for this trusted local fork.
+   The installed desktop SDK requires it for `sys_WebSocket.register`; without
+   it the bridge cannot connect. Header-menu visibility is optional. Leave
+   marketplace **Auto update** off for this maintained local package.
+4. Read `extension_runtime_info` through a fresh normal MCP client. Require the
+   expected UUID/version and package-receipt buildTag, plus
+   `lib.footprint.create`, `lib.footprint.delete`, `editor.closeDocument`, and `extension.runtimeInfo`
+   in `supportedMethods`. An old extension must return `Unknown method`.
+5. After protecting open project work, cold restart EasyEDA and repeat the same
+   runtime check. A successful build or version label alone is not acceptance.
 
 Point your MCP client (Claude Code or otherwise) at the
-`easyeda-agent-mcp-server` binary in `dist/mcp-server/`. The bridge
+Node entry `dist/mcp-server/index.js`. The bridge
 daemon is spawned automatically on first tool call and listens on
 `127.0.0.1:16168`.
 
-Same-version reinstalls are a no-op in EasyEDA Pro. Bump the version in
-`extension.json` before rebuilding if you want your changes to take
-effect. `bridge_restart` reloads only `dist/bridge-daemon`; it never reloads
-the installed `.eext` bundle.
+The inspected native importer does not have a same-version no-op gate: it
+unloads/deletes the previous UUID then adds the index/package/files. Malformed
+orphan rows can make that non-atomic sequence fail partway through. Normal
+numeric version comparison does not explain a 1.5.16→1.5.13 downgrade; no such
+auto-update cause is assumed. `bridge_restart` reloads only
+`dist/bridge-daemon`; it never reloads the installed `.eext` bundle. See
+[the measured storage failure and local-fork procedure](docs/local-fork-runtime-repair-20261105.md).
+Version1.5.19 permits the five existing public pad operations in PCB and footprint editors; see [the exact gate, mask parameters and persistence checks](docs/footprint-pad-public-sdk-20261105.md).
+
+For memory-limited hosts, run tests serially with a bounded Node heap:
+
+```powershell
+$env:NODE_OPTIONS = '--max-old-space-size=384'
+node --require ts-node/register --test --test-concurrency=1 tests/plugin-runtime-guards.test.ts tests/lib-footprint-create.test.ts tests/sch-drc-details.test.ts tests/local-fork-runtime.test.ts tests/editor-close-document.test.ts
+```
+
+For disposable library probe cleanup, save actual metadata/source first, close
+only its observed tab with `editor_close_document` (exact `confirmTabId` and
+`acknowledgeDiscardUnsaved:true`), then separately delete the exact confirmed
+asset UUID and verify absence. **The public close SDK directly discards unsaved
+data.** The tool does not save, close all tabs, or supply force/discard overrides;
+never use an HDAS design tab as a cleanup probe.
+
+The 2026-11-05 native fixture test verified installation after cold restart and
+completed one disposable create/read/source-backup/close/delete cleanup using
+independent absence evidence. Project lookup namespaces differ from metadata
+owners, delete uses the case-sensitive `Project` alias in this installed SDK,
+and true deletion can precede backend completion. The original helper STOP
+receipts remain unchanged; [the measured SDK behavior and acceptance limits](docs/local-fork-runtime-repair-20261105.md#project-namespace-and-metadata-owner-are-different)
+document the full evidence and why a generic get error is not absence proof.
 
 ## Provenance
 

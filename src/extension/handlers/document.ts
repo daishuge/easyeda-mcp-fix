@@ -63,6 +63,10 @@ export const documentHandlers: Record<string, (params: Record<string, any>) => P
 		return eda.pcb_SelectControl.clearSelected();
 	},
 
+	'pcb.select.doSelect': async (params) => {
+		return eda.pcb_SelectControl.doSelectPrimitives(params.primitiveIds);
+	},
+
 	// === Pad ===
 
 	'pcb.getAll.pad': async (params) => {

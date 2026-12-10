@@ -244,7 +244,7 @@ Use the depth parameter (default 2) to automatically trace through $-prefixed ne
 		{
 			name: 'sch_run_drc',
 			description:
-				'Run Design Rule Check (DRC) on the schematic. Returns { passed, errors? }. Some EDA Pro builds report only a pass/fail boolean at runtime (upstream pro-api-sdk issue #27); in that case "errors" is absent and a note says per-violation detail is unavailable.',
+				'Run Design Rule Check (DRC) on the schematic. Native passed/errors are preserved. On failure, attaches bounded public sys_Log messages with raw millisecond timestamps inside this check, or explicit detailsUnavailable. Some EDA Pro builds return only booleans or category/count summaries.',
 			inputShape: withQueryParams({
 				strict: z.boolean().optional().describe('Whether to run strict DRC checks'),
 				userInterface: z.boolean().optional().describe('Whether to show DRC results in UI'),

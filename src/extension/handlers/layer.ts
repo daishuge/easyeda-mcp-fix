@@ -27,6 +27,24 @@ export const layerHandlers: Record<string, (params: Record<string, any>) => Prom
 		return eda.pcb_Layer.setTheNumberOfCopperLayers(params.count);
 	},
 
+	'pcb.layer.getCurrentPhysicalStackingConfigurationName': async () => {
+		return eda.pcb_Layer.getCurrentPhysicalStackingConfigurationName();
+	},
+
+	'pcb.layer.getCurrentPhysicalStackingConfiguration': async () => {
+		return eda.pcb_Layer.getCurrentPhysicalStackingConfiguration();
+	},
+
+	'pcb.layer.getAllPhysicalStackingConfigurations': async () => {
+		return eda.pcb_Layer.getAllPhysicalStackingConfigurations();
+	},
+
+	'pcb.layer.overwriteCurrentPhysicalStackingConfiguration': async (params) => {
+		return eda.pcb_Layer.overwriteCurrentPhysicalStackingConfiguration(
+			params.physicalStackingConfiguration,
+		);
+	},
+
 	'pcb.layer.modify': async (params) => {
 		return eda.pcb_Layer.modifyLayer(params.layer, params.property);
 	},

@@ -94,6 +94,11 @@ eda.lib_Footprint.copy(footprintUuid, srcLibUuid, targetLibUuid, ...)
 eda.lib_3DModel.copy(modelUuid, srcLibUuid, targetLibUuid, ...)
 ```
 
+The normal MCP surface exposes `lib_footprint_create` in version1.5.16, using
+the installed SDK's compatible four-argument prefix. It returns the native UUID
+without copying assets or synthesizing IDs. Existing metadata/open/source tools
+provide separate readback. See [public footprint creation and deployment limits](footprint-create-public-sdk-20261105.md).
+
 `Device.copy` does not document whether it deep-copies the associated symbol/footprint/3D; if cross-library refs cause grief in offline-edited NDJSON, copy those assets too as cheap insurance.
 
 `Device.create`'s `association` field accepts `{symbolType, symbolUuid, symbol: {uuid, libraryUuid}, footprintUuid, footprint, model3D, imageData}` — so you can either reuse existing assets or mint new ones first via `Symbol.create` / `Footprint.create`.

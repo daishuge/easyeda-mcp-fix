@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { ToolDef, ToolContext } from '../types';
 import { withInstanceParam } from './query-params';
+import { confirmedFootprintDeletion } from '../../lib/footprint-delete-guard';
 
 export function libTools(ctx: ToolContext): ToolDef[] {
 	return [
@@ -11,7 +12,7 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 				key: z.string().describe('Search keyword (e.g. "2.2k resistor", "STM32F103", "0805 capacitor")'),
 				libraryUuid: z.string().optional().describe('Library UUID to search in (omit to search all libraries)'),
 				itemsOfPage: z.number().optional().describe('Number of results per page (default varies)'),
-				page: z.number().optional().describe('Page number (0-based)'),
+				page: z.number().int().min(1).optional().describe('Page number (1-based; native SDK rejects page 0)'),
 			}),
 			handler: async (params) => {
 				const result = await ctx.sendToExtension('lib.device.search', params);
@@ -88,6 +89,27 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 		},
 
 		// ─── lib_Symbol ───────────────────────────────────────────────────────────
+
+		{
+			name: 'lib_symbol_create',
+			description: 'Create an empty symbol in a writable personal/team/project library. Use lib_symbol_update_document_source immediately afterward to supply the complete .esym source. Returns the new symbol UUID.',
+			inputShape: withInstanceParam({
+				libraryUuid: z.string().describe('Writable destination library UUID'),
+				symbolName: z.string().describe('New symbol name'),
+				symbolType: z.number().int().optional().describe('EasyEDA symbol type; defaults to 2 (component)'),
+				description: z.string().optional(),
+			}),
+			handler: async ({ libraryUuid, symbolName, symbolType, description, instance_id }) => {
+				const result = await ctx.sendToExtension('lib.symbol.create', {
+					libraryUuid,
+					symbolName,
+					symbolType,
+					description,
+					instance_id,
+				});
+				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+			},
+		},
 
 		{
 			name: 'lib_symbol_get',
@@ -175,7 +197,132 @@ export function libTools(ctx: ToolContext): ToolDef[] {
 			},
 		},
 
+		// ─── lib_Footprint ────────────────────────────────────────────────────────
+
+		{
+			name: 'lib_footprint_create',
+			description: 'Create an empty footprint in an explicitly selected writable personal/team/project library using the public SDK. Returns the native footprint UUID, or null when the SDK returns no UUID. Use lib_get_project_library_uuid for the current project library; then lib_footprint_get/open_in_editor and document_get_source for independent readback. Populate pads with lib_footprint_update_document_source; this call does not assign a device or create PCB pads.',
+			inputShape: withInstanceParam({
+				libraryUuid: z.string().min(1).describe('Explicit writable destination library UUID'),
+				footprintName: z.string().min(1).describe('New footprint name'),
+				classification: z.array(z.string()).optional().describe('Optional classification path; [] means unclassified. Legacy classification-index objects are not exposed.'),
+				description: z.string().optional(),
+			}),
+			handler: async ({ libraryUuid, footprintName, classification, description, instance_id }) => {
+				const result = await ctx.sendToExtension('lib.footprint.create', {
+					libraryUuid,
+					footprintName,
+					classification,
+					description,
+					instance_id,
+				});
+				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+			},
+		},
+
+		{
+			name: 'lib_footprint_delete',
+			description: 'IRREVERSIBLE: delete one explicitly identified library footprint using the public SDK. No automatic backup or undo. First verify lib_footprint_get, open it with lib_footprint_open_in_editor and save document_get_source plus metadata/library UUID outside the application. Repeat the exact footprintUuid as confirmFootprintUuid. Never delete a referenced production asset as a test. Returns the native boolean unchanged.',
+			inputShape: withInstanceParam({
+				footprintUuid: z.string().min(1).describe('Exact footprint UUID to delete'),
+				libraryUuid: z.string().min(1).describe('Explicit library containing that exact footprint'),
+				confirmFootprintUuid: z.string().min(1).describe('Repeat footprintUuid exactly to confirm irreversible deletion'),
+			}),
+			handler: async (params) => {
+				confirmedFootprintDeletion(params);
+				const result = await ctx.sendToExtension('lib.footprint.delete', params);
+				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+			},
+		},
+
+		{
+			name: 'lib_footprint_get',
+			description: 'Get a library footprint\'s metadata (name, classification, description) by UUID. Does NOT return the footprint source — use lib_footprint_open_in_editor + document_get_source for that.',
+			inputShape: withInstanceParam({
+				footprintUuid: z.string().describe('Footprint UUID'),
+				libraryUuid: z.string().optional().describe('Library UUID (defaults to system library)'),
+			}),
+			handler: async ({ footprintUuid, libraryUuid, instance_id }) => {
+				const result = await ctx.sendToExtension('lib.footprint.get', { footprintUuid, libraryUuid, instance_id });
+				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+			},
+		},
+
+		{
+			name: 'lib_footprint_open_in_editor',
+			description: 'Open a library footprint in the EasyEDA editor as a tab. Returns the new tabId — use that as the document UUID for document_get_source.',
+			inputShape: withInstanceParam({
+				footprintUuid: z.string().describe('Footprint UUID'),
+				libraryUuid: z.string().describe('Library UUID containing the footprint'),
+				splitScreenId: z.string().optional().describe('Split screen ID (defaults to last-focused split)'),
+			}),
+			handler: async ({ footprintUuid, libraryUuid, splitScreenId, instance_id }) => {
+				const result = await ctx.sendToExtension('lib.footprint.openInEditor', {
+					footprintUuid,
+					libraryUuid,
+					splitScreenId,
+					instance_id,
+				});
+				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+			},
+		},
+
+		{
+			name: 'lib_footprint_update_document_source',
+			description: 'Replace a library footprint\'s entire source. The footprint must live in a library you can write to (personal/team/project). Returns boolean success.',
+			inputShape: withInstanceParam({
+				footprintUuid: z.string().describe('Footprint UUID'),
+				libraryUuid: z.string().describe('Library UUID containing the footprint'),
+				documentSource: z.string().describe('New footprint source (same format as document_get_source)'),
+			}),
+			handler: async ({ footprintUuid, libraryUuid, documentSource, instance_id }) => {
+				const result = await ctx.sendToExtension('lib.footprint.updateDocumentSource', {
+					footprintUuid,
+					libraryUuid,
+					documentSource,
+					instance_id,
+				});
+				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+			},
+		},
+
 		// ─── lib_Device ───────────────────────────────────────────────────────────
+
+		{
+			name: 'lib_device_create',
+			description: 'Create a device in a writable library and bind it to an existing symbol, footprint and optional 3D model. Returns the new device UUID.',
+			inputShape: withInstanceParam({
+				libraryUuid: z.string().describe('Writable destination library UUID'),
+				deviceName: z.string().describe('New device name'),
+				association: z.object({
+					symbol: z.object({ uuid: z.string(), libraryUuid: z.string() }),
+					footprint: z.object({ uuid: z.string(), libraryUuid: z.string() }).optional(),
+					model3D: z.object({ uuid: z.string(), libraryUuid: z.string() }).optional(),
+				}),
+				description: z.string().optional(),
+				property: z.object({
+					name: z.string().nullable().optional(),
+					designator: z.string().optional(),
+					addIntoBom: z.boolean().optional(),
+					addIntoPcb: z.boolean().optional(),
+					manufacturer: z.string().nullable().optional(),
+					manufacturerId: z.string().nullable().optional(),
+					supplier: z.string().nullable().optional(),
+					supplierId: z.string().nullable().optional(),
+				}).optional(),
+			}),
+			handler: async ({ libraryUuid, deviceName, association, description, property, instance_id }) => {
+				const result = await ctx.sendToExtension('lib.device.create', {
+					libraryUuid,
+					deviceName,
+					association,
+					description,
+					property,
+					instance_id,
+				});
+				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+			},
+		},
 
 		{
 			name: 'lib_device_copy',

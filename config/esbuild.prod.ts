@@ -1,4 +1,22 @@
 import esbuild from 'esbuild';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+// Hash exact inputs, including paths, so same-version rebuilds remain distinguishable.
+function extensionSourceBuildTag(): string {
+	const root = path.resolve(__dirname, '..');
+	const files = ['extension.json', 'config/esbuild.prod.ts'];
+	for (const directory of ['src/extension', 'src/lib']) {
+		for (const name of fs.readdirSync(path.join(root, directory), { recursive: true })) {
+			const relative = `${directory}/${String(name).replace(/\\/g, '/')}`;
+			if (relative.endsWith('.ts') && fs.statSync(path.join(root, relative)).isFile()) files.push(relative);
+		}
+	}
+	const hash = createHash('sha256');
+	for (const relative of files.sort()) hash.update(relative+'\0').update(fs.readFileSync(path.join(root, relative))).update('\0');
+	return 'sha256:'+hash.digest('hex');
+}
 
 // Extension build: IIFE for EDA Pro browser environment
 const extensionConfig: esbuild.BuildOptions = {
@@ -12,6 +30,7 @@ const extensionConfig: esbuild.BuildOptions = {
 	globalName: 'edaEsbuildExportName',
 	treeShaking: true,
 	ignoreAnnotations: true,
+	define: { CAMERON_EXTENSION_BUILD_TAG: JSON.stringify(extensionSourceBuildTag()) },
 };
 
 // MCP Server build: CJS for Node.js

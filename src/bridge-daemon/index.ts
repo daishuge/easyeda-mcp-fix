@@ -102,8 +102,6 @@ function tryParseAuthToken(raw: string): string | null | undefined {
 // on Board 3-sized schematics can exceed the default; override with
 // EDA_REQUEST_TIMEOUT_MS (or the EASYEDA_ alias) to raise. Parsing lives in
 // protocol.ts so the MCP-server proxy sizes its timeout from the same value.
-const EXTENSION_REQUEST_TIMEOUT_MS = extensionRequestTimeoutMs();
-
 interface Extension {
 	ws: WebSocket;
 	info: InstanceInfo;
@@ -197,11 +195,12 @@ function resolveExtension(instanceId: string | undefined): Extension {
 
 function sendToExtensionRaw(ext: Extension, method: string, params: Record<string, unknown>): Promise<unknown> {
 	const id = nextExtRequestId();
+	const timeoutMs = extensionRequestTimeoutMs(method);
 	return new Promise((resolve, reject) => {
 		const timer = setTimeout(() => {
 			pendingExtRequests.delete(id);
-			reject(new Error(`Request timed out after ${EXTENSION_REQUEST_TIMEOUT_MS}ms: ${method}`));
-		}, EXTENSION_REQUEST_TIMEOUT_MS);
+			reject(new Error(`Request timed out after ${timeoutMs}ms: ${method}`));
+		}, timeoutMs);
 		pendingExtRequests.set(id, { resolve, reject, timer, instanceId: ext.info.instanceId, ws: ext.ws });
 		try {
 			ext.ws.send(JSON.stringify({ id, method, params }));

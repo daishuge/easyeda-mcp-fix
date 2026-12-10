@@ -98,6 +98,122 @@ async function fetchCurrentSourceAndContext(
 export function fileManagerTools(ctx: ToolContext): ToolDef[] {
 	return [
 		{
+			name: 'pcb_create_document',
+			description: `Create an empty PCB document in the currently open EasyEDA project.
+Omit boardName to create a detached staging PCB. This is useful for verifying
+schematic-to-PCB import without mutating an existing board. Returns the PCB UUID.`,
+			inputShape: withInstanceParam({
+				boardName: z.string().min(1).optional().describe('Optional board name to attach the PCB to'),
+				pcbName: z.string().min(1).optional().describe('Optional PCB document name'),
+			}),
+			handler: async ({ instance_id, ...rest }) => {
+				const result = await ctx.sendToExtension('pcb.createDocument', { instance_id, ...rest });
+				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+			},
+		},
+		{
+			name: 'pcb_delete_document',
+			description: 'Delete a PCB document by UUID. Intended for cleaning up detached staging PCBs created by pcb_create_document.',
+			inputShape: withInstanceParam({
+				pcbUuid: z.string().min(1).describe('PCB document UUID to delete'),
+			}),
+			handler: async ({ instance_id, ...rest }) => {
+				const result = await ctx.sendToExtension('pcb.deleteDocument', { instance_id, ...rest });
+				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+			},
+		},
+		{
+			name: 'schematic_delete_document',
+			description: `Permanently delete one detached EasyEDA schematic document by UUID.
+Both UUID fields must match exactly. Use this only after project_get_structure confirms
+the schematic is detached and is an unwanted duplicate.`,
+			inputShape: withInstanceParam({
+				schematicUuid: z.string().min(1).describe('Exact detached schematic UUID to delete'),
+				confirmSchematicUuid: z.string().min(1).describe('Repeat the exact schematic UUID as confirmation'),
+			}),
+			handler: async ({ instance_id, schematicUuid, confirmSchematicUuid }) => {
+				if (schematicUuid !== confirmSchematicUuid) {
+					throw new Error('Schematic deletion confirmation must exactly match schematicUuid');
+				}
+				const result = await ctx.sendToExtension('schematic.deleteDocument', {
+					instance_id,
+					schematicUuid,
+					confirmSchematicUuid,
+				});
+				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+			},
+		},
+		{
+			name: 'project_delete_board',
+			description: `Permanently delete one EasyEDA board association by exact board name.
+EasyEDA Pro may leave the board's schematic and PCB as detached documents; always re-read
+project_get_structure and explicitly remove only confirmed duplicates. Both name fields must match exactly.`,
+			inputShape: withInstanceParam({
+				boardName: z.string().min(1).describe('Exact EasyEDA board name to delete'),
+				confirmBoardName: z.string().min(1).describe('Repeat the exact board name as a destructive-action confirmation'),
+			}),
+			handler: async ({ instance_id, boardName, confirmBoardName }) => {
+				if (boardName !== confirmBoardName) {
+					throw new Error('Board deletion confirmation must exactly match boardName');
+				}
+				const result = await ctx.sendToExtension('project.deleteBoard', {
+					instance_id,
+					boardName,
+					confirmBoardName,
+				});
+				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+			},
+		},
+		{
+			name: 'project_delete_detached_schematic',
+			description: `Delete one confirmed detached schematic and its explicitly listed pages.
+Use project_get_structure first. The schematic UUID and ordered page UUID list must each
+be repeated exactly; this tool is intended only for cleanup of a known duplicate.`,
+			inputShape: withInstanceParam({
+				schematicUuid: z.string().min(1).describe('Exact detached schematic UUID'),
+				confirmSchematicUuid: z.string().min(1).describe('Repeat the exact schematic UUID'),
+				pageUuids: z.array(z.string().min(1)).describe('Exact schematic page UUIDs to delete first'),
+				confirmPageUuids: z.array(z.string().min(1)).describe('Repeat pageUuids in the same order'),
+			}),
+			handler: async ({ instance_id, ...rest }) => {
+				const params = rest as {
+					schematicUuid: string;
+					confirmSchematicUuid: string;
+					pageUuids: string[];
+					confirmPageUuids: string[];
+				};
+				if (params.schematicUuid !== params.confirmSchematicUuid) {
+					throw new Error('Detached schematic deletion confirmation must exactly match schematicUuid');
+				}
+				if (JSON.stringify(params.pageUuids) !== JSON.stringify(params.confirmPageUuids)) {
+					throw new Error('Detached schematic page confirmations must exactly match pageUuids in the same order');
+				}
+				const result = await ctx.sendToExtension('project.deleteDetachedSchematic', { instance_id, ...params });
+				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+			},
+		},
+		{
+			name: 'project_delete_detached_pcb',
+			description: `Delete one confirmed detached PCB document by UUID.
+Use project_get_structure first. Both UUID fields must match exactly; this tool is
+intended only for cleanup of a known duplicate.`,
+			inputShape: withInstanceParam({
+				pcbUuid: z.string().min(1).describe('Exact detached PCB UUID'),
+				confirmPcbUuid: z.string().min(1).describe('Repeat the exact PCB UUID'),
+			}),
+			handler: async ({ instance_id, pcbUuid, confirmPcbUuid }) => {
+				if (pcbUuid !== confirmPcbUuid) {
+					throw new Error('Detached PCB deletion confirmation must exactly match pcbUuid');
+				}
+				const result = await ctx.sendToExtension('project.deleteDetachedPcb', {
+					instance_id,
+					pcbUuid,
+					confirmPcbUuid,
+				});
+				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+			},
+		},
+		{
 			name: 'project_create',
 			description: `Create an empty EasyEDA Pro project and return its UUID.
 Use this when a safe staging target is required before importing a project archive.
@@ -274,7 +390,11 @@ All internal files are human-readable newline-delimited JSON arrays.${WORKFLOW_H
 		{
 			name: 'project_import_file',
 			description: `Import a project file (.epro or .epro2) from a local path into EasyEDA Pro.
-Can import into an existing project (replacing its contents) or create a new project.
+Can import into an existing project or create a new project.
+WARNING: an existing-project import merges documents; it does not overwrite existing
+boards, schematics, PCBs, or panels. Importing a project into itself can create renamed
+duplicates such as Board1_1. Use an empty staging project for a clean import, or explicit
+per-document/library updates for a narrow existing-project change.
 Supports EasyEDA Pro, Altium, KiCad, EAGLE, PADS, and LTspice formats.
 When importing into an existing project (existingProjectUuid set), a backup of the prior
 project state is taken automatically and committed to a local git-tracked repo — the
@@ -290,7 +410,7 @@ and pass existingProjectUuid when the intended operation was a new-project impor
 					'Altium Designer', 'Protel', 'OrCAD', 'EAGLE', 'KiCad', 'PADS', 'LTspice', 'Allegro',
 				]).optional().describe('Source format (default: EasyEDA Pro)'),
 				existingProjectUuid: z.string().optional().describe(
-					'UUID of existing project to import into. If omitted, creates a new project.',
+					'UUID of a target project to merge into. Does not replace existing documents; use an empty staging project for a clean import. If omitted, creates a new project.',
 				),
 			}),
 			handler: async ({ filePath, instance_id, existingProjectUuid, ...rest }) => {

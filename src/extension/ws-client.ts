@@ -19,6 +19,9 @@ import { editorHandlers } from './handlers/editor';
 import { fileManagerHandlers } from './handlers/file-manager';
 import { describeError, setBridgeLogEmitter } from './diag';
 import { normalizePcbParams } from './handlers/pcb-params';
+import { switchToDocument } from './document-target';
+import { runtimeInfo } from './runtime-info';
+import { notifyExternalPermissionOnce, PermissionNoticeState } from './external-permission-notice';
 
 // Single bridge daemon owns the WebSocket port. No more scanning.
 // 16168 is one above the legacy 15168-15207 scan range — chosen so the
@@ -232,8 +235,18 @@ async function getInstanceInfo(): Promise<Record<string, any>> {
 
 // Register the instance.getInfo handler alongside other handlers
 allHandlers['instance.getInfo'] = async () => getInstanceInfo();
+export function getExtensionRuntimeInfo(): Record<string, unknown> {
+	return runtimeInfo(extensionConfig, allHandlers);
+}
+allHandlers['extension.runtimeInfo'] = async () => getExtensionRuntimeInfo();
 
-async function requireDocumentType(method: string): Promise<void> {
+// The public pad SDK is shared by PCB(3) and footprint(4) editors. Keep this
+// exact set narrow: other pcb.* methods retain the original PCB-only gate.
+const FOOTPRINT_PAD_METHODS = new Set([
+	'pcb.create.pad', 'pcb.get.pad', 'pcb.getAll.pad', 'pcb.modify.pad', 'pcb.delete.pad',
+]);
+
+export async function requireDocumentType(method: string): Promise<void> {
 	const requiresPcb = method.startsWith('pcb.');
 	const requiresSch = method.startsWith('sch.');
 	if (!requiresPcb && !requiresSch) return;
@@ -241,11 +254,12 @@ async function requireDocumentType(method: string): Promise<void> {
 	const doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
 	const docType = doc?.documentType;
 
-	if (requiresPcb && docType !== 3) {
+	const allowsFootprint = FOOTPRINT_PAD_METHODS.has(method);
+	if (requiresPcb && docType !== 3 && !(allowsFootprint && docType === 4)) {
 		const current =
 			docType === 1 ? ' (a schematic is currently open)' : docType != null ? '' : ' (no document is open)';
 		throw new Error(
-			`This tool requires a PCB document, but the currently active tab is not a PCB${current}. Pass a PCB document UUID as the "document" parameter, or use editor_open_document to switch.`,
+			`This tool requires a ${allowsFootprint ? 'PCB or footprint' : 'PCB'} document, but the currently active tab is not a ${allowsFootprint ? 'PCB or footprint' : 'PCB'}${current}. Pass a ${allowsFootprint ? 'PCB or footprint' : 'PCB'} document UUID as the "document" parameter, or use editor_open_document to switch.`,
 		);
 	}
 
@@ -293,34 +307,6 @@ function enqueueRequest(task: () => Promise<void>): void {
 		);
 		return slot;
 	});
-}
-
-async function switchToDocument(document: string): Promise<unknown> {
-	const [itemUuid, suffix] = document.split('@');
-	if (!suffix) {
-		return eda.dmt_EditorControl.openDocument(itemUuid);
-	}
-	const tree: any = await eda.dmt_EditorControl.getSplitScreenTree();
-	let doctype: number | undefined;
-	(function walk(node: any): void {
-		if (doctype !== undefined) return;
-		if (node?.tabs) {
-			for (const t of node.tabs) {
-				if (t.tabId === document) {
-					doctype = t.data?.doctype;
-					return;
-				}
-			}
-		}
-		if (node?.children) for (const c of node.children) walk(c);
-	})(tree);
-	if (doctype === 2) {
-		return eda.lib_Symbol.openInEditor(itemUuid, suffix);
-	}
-	if (doctype === 4) {
-		return eda.lib_Footprint.openInEditor(itemUuid, suffix);
-	}
-	return eda.dmt_EditorControl.openDocument(itemUuid);
 }
 
 function handleMessage(extensionUuid: string, event: MessageEvent<any>): void {
@@ -542,6 +528,7 @@ function connect(extensionUuid: string): void {
 			() => {
 				setConnecting(false);
 				setConnected(true);
+				delete (globalThis as any)[`__cameron_permission_notice_${extensionUuid}`];
 				setLastReceived(Date.now());
 				(globalThis as any)[CONNECTED_EVER_KEY] = true;
 				// Reset reconnect cadence so future drops get the eager 2s/5s retries
@@ -563,8 +550,15 @@ function connect(extensionUuid: string): void {
 				);
 			},
 		);
-	} catch {
+	} catch (error) {
 		setConnecting(false);
+		const key = `__cameron_permission_notice_${extensionUuid}`;
+		const state: PermissionNoticeState = (globalThis as any)[key] ||= {};
+		notifyExternalPermissionOnce(error, state, () => eda.sys_Message.showToastMessage(
+			'Cameron EasyEDA MCP：请在「高级 > 扩展管理器」开启「允许外部交互」。连接将自动重试。',
+			ESYS_ToastMessageType.WARNING,
+			10,
+		));
 		// register() threw synchronously — retry later rather than staying dead.
 		scheduleReconnect(extensionUuid);
 	}

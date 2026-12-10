@@ -1,9 +1,9 @@
 {
-	"name": "easyeda-agent-mcp-server",
-	"uuid": "0d3d35b927d9451ba42c527576079161",
-	"displayName": "EasyEDA Agent",
+	"name": "cameron-easyeda-mcp",
+	"uuid": "c875c7010e3047cab0e33fcf3fa6451f",
+	"displayName": "Cameron EasyEDA MCP",
 	"description": "MCP Bridge - Connect Claude Code to EasyEDA Pro",
-	"version": "1.5.5",
+	"version": "1.5.19",
 	"publisher": "sheares",
 	"engines": {
 		"eda": ">=2.2.47"

@@ -1,9 +1,19 @@
 import type { ToolDef, ToolContext } from '../types';
 import { z } from 'zod';
-import { withDocumentParam, withQueryParams } from './query-params';
+import { withDocumentParam, withQueryParams, withInstanceParam } from './query-params';
 
 export function analysisTools(ctx: ToolContext): ToolDef[] {
 	return [
+		{
+			name: 'extension_runtime_info',
+			description: 'Read the executing extension itself: embedded UUID/version/display name, reproducible source buildTag and supportedMethods derived from its actual dispatch registry. Read-only; no document required. An old extension without this handler must fail with Unknown method rather than reporting the daemon version. Compare this result with the exact package receipt after installation and cold restart.',
+			inputShape: withInstanceParam({}),
+			handler: async (params) => {
+				const result = await ctx.sendToExtension('extension.runtimeInfo', params);
+				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+			},
+		},
+
 		{
 			name: 'pcb_highlight_net',
 			description: 'Highlight a specific net in the PCB editor for visual inspection',
@@ -34,6 +44,18 @@ export function analysisTools(ctx: ToolContext): ToolDef[] {
 			inputShape: withDocumentParam({}),
 			handler: async (params) => {
 				const result = await ctx.sendToExtension('pcb.select.clear', params);
+				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+			},
+		},
+
+		{
+			name: 'pcb_select_primitives',
+			description: 'Select PCB primitives by primitive ID. This selects components as components, which is useful for invoking component-level UI actions such as editing a footprint.',
+			inputShape: withDocumentParam({
+				primitiveIds: z.union([z.string(), z.array(z.string()).min(1)]).describe('One primitive ID or a non-empty list of primitive IDs'),
+			}),
+			handler: async (params) => {
+				const result = await ctx.sendToExtension('pcb.select.doSelect', params);
 				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
 			},
 		},

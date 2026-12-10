@@ -97,6 +97,7 @@ export interface SymbolInfo {
 	symbolType: number;
 	pins: Array<{
 		id: string;
+		partName?: string;
 		number: string;
 		name: string;
 		pinType: string;
@@ -191,16 +192,22 @@ export function parseSymbol(source: string): { symbol: SymbolInfo; validation: V
 
 	const pins: SymbolInfo['pins'] = [];
 	let currentPin: SymbolInfo['pins'][number] | null = null;
+	let partName = '';
 
 	for (const line of lines) {
 		if (line.kind !== 'known') continue;
 		const d = line.data;
 		const tag = d[0];
 
-		if (tag === 'PIN') {
+		if (tag === 'PART') {
+			if (currentPin) pins.push(currentPin);
+			currentPin = null;
+			partName = String(d[1] ?? '');
+		} else if (tag === 'PIN') {
 			if (currentPin) pins.push(currentPin);
 			currentPin = {
 				id: d[1] as string,
+				partName,
 				x: d[4] as number,
 				y: d[5] as number,
 				length: d[6] as number,
@@ -353,6 +360,9 @@ export function parseSchematic(
 		if (sym.symbolType === 18) comp.isPowerSymbol = true;
 
 		for (const sp of sym.pins) {
+			// A multipart symbol file contains all units; an instance renders only
+			// the named PART. Including the other units invents phantom pins.
+			if (sp.partName && comp.partName && sp.partName !== comp.partName) continue;
 			const [rx, ry] = transformSymbolPoint(sp.x, sp.y, comp.rotation, comp.flip);
 			const pin: PinInfo = {
 				symbolPinId: sp.id,

@@ -52,19 +52,39 @@ export function wsPort(): number {
 // if the proxy gave up first, the daemon would still complete the (possibly
 // destructive) operation and a model retry would execute it twice.
 export const DEFAULT_EXTENSION_REQUEST_TIMEOUT_MS = 45000;
-export function extensionRequestTimeoutMs(): number {
-	const raw = process.env.EDA_REQUEST_TIMEOUT_MS ?? process.env.EASYEDA_REQUEST_TIMEOUT_MS;
-	if (!raw) return DEFAULT_EXTENSION_REQUEST_TIMEOUT_MS;
+export const DEFAULT_DRC_REQUEST_TIMEOUT_MS = 180000;
+
+function parsePositiveTimeout(raw: string | undefined, fallback: number): number {
+	if (!raw) return fallback;
 	const parsed = Number(raw);
-	if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_EXTENSION_REQUEST_TIMEOUT_MS;
+	if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
 	return parsed;
+}
+
+export function extensionRequestTimeoutMs(method?: string): number {
+	const defaultRaw = process.env.EDA_REQUEST_TIMEOUT_MS ?? process.env.EASYEDA_REQUEST_TIMEOUT_MS;
+	const defaultTimeout = parsePositiveTimeout(defaultRaw, DEFAULT_EXTENSION_REQUEST_TIMEOUT_MS);
+	if (method !== 'pcb.drc.check') return defaultTimeout;
+
+	// A dense 4-layer board can legitimately take well over 45 seconds to run
+	// full DRC. Keep the ordinary RPC budget short, but give this one read-only
+	// analysis call enough time to return its real result instead of timing out
+	// while EasyEDA continues calculating in the background.
+	return parsePositiveTimeout(
+		process.env.EDA_DRC_REQUEST_TIMEOUT_MS,
+		Math.max(defaultTimeout, DEFAULT_DRC_REQUEST_TIMEOUT_MS),
+	);
 }
 
 // Worst case for one tool call daemon-side: up to three extension RPCs
 // (e.g. document_set_source: context fetch + backup fetch + write) plus git
 // work. The proxy must outlast that.
 export function callToolTimeoutMs(): number {
-	return extensionRequestTimeoutMs() * 3 + 30000;
+	const worstCaseExtensionTimeout = Math.max(
+		extensionRequestTimeoutMs(),
+		extensionRequestTimeoutMs('pcb.drc.check'),
+	);
+	return worstCaseExtensionTimeout * 3 + 30000;
 }
 
 // Idle exit: daemon exits this many seconds after the last MCP client and
